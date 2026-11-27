@@ -665,11 +665,29 @@ class VideoSR:
         return tile_hw
 
     def _encode(self, video: torch.Tensor) -> torch.Tensor:
-        """(T, 3, H, W) uint8 -> scaled KVAE latents (1, C, t, h, w)."""
-        pixels = video.permute(1, 0, 2, 3).unsqueeze(0).to(self.device, self.vae.dtype)
-        pixels = pixels / 128 - 1  # the KVAE was trained on pixels / 128 - 1
-        latents = self.vae.encode(pixels, return_dict=False)[0].mode()
-        return latents * self.vae.config.scaling_factor
+        """(T, 3, H, W) uint8 in system RAM -> scaled KVAE latents (1, C, t, h, w).
+
+        The same segments as `vae.encode`, with the same results, but each segment's pixels
+        are sent to the GPU only when it is encoded: the whole window at once would need
+        about 3.5 GB per 5 s of 720p source (and grows with its area), on top of the estimate
+        the windows are sized from.
+        """
+        import diffusers.models.autoencoders.autoencoder_kandinsky6_sr as kvae
+
+        frames = video.shape[0]
+        lengths = [min(kvae.SEGMENT_FRAMES + 1, frames)]
+        while sum(lengths) < frames:
+            lengths.append(min(kvae.SEGMENT_FRAMES, frames - sum(lengths)))
+        cache = self.vae.encoder.make_cache()  # carries the causal convolutions across segments
+        means, first = [], 0
+        for length in lengths:
+            pixels = video[first:first + length].permute(1, 0, 2, 3).unsqueeze(0).to(self.device, self.vae.dtype)
+            pixels = pixels / 128 - 1  # the KVAE was trained on pixels / 128 - 1
+            moments = self.vae.encoder(pixels, cache)
+            means.append(moments[:, :moments.shape[1] // 2])  # the posterior's mean, i.e. its mode()
+            del pixels, moments
+            first += length
+        return torch.cat(means, dim=2) * self.vae.config.scaling_factor
 
     def _decode(self, latents: torch.Tensor) -> torch.Tensor:
         """(B, C, t, h, w) latents -> (B, 3, T, H, W) pixels 0..255 (float16 on the CPU when decoded in strips)."""
@@ -808,7 +826,8 @@ class VideoSR:
         with self.residency.use(upscaler), torch.no_grad():
             for top, left in plan.grid:
                 piece = latents[:, :, :, top // snap:(top + tile_h) // snap, left // snap:(left + tile_w) // snap]
-                lq_tiles.append(upscaler(piece.to(self.dtype)).to(self.dtype))
+                # Kept in system RAM until its turn: 16 tiles of a 5 s window hold ~0.6 GB.
+                lq_tiles.append(upscaler(piece.to(self.dtype)).to("cpu", self.dtype))
         del latents
 
         # 2. Denoise each tile in two steps, decode it and blend it into the canvas.
@@ -818,7 +837,7 @@ class VideoSR:
         try:
             for start in range(0, tiles, batch):
                 indices = list(range(start, min(start + batch, tiles)))
-                lq = torch.cat([lq_tiles[i] for i in indices]).permute(0, 2, 3, 4, 1)  # (B, t, h, w, C)
+                lq = torch.cat([lq_tiles[i] for i in indices]).to(self.device).permute(0, 2, 3, 4, 1)  # (B, t, h, w, C)
                 if len(clip_noise) < indices[-1] + 1:
                     # One draw for this batch over the whole clip: with a single window this is
                     # exactly the noise of an unwindowed run.
@@ -842,7 +861,7 @@ class VideoSR:
                 for tile, index in zip(decoded, indices):
                     top, left = plan.grid[index]
                     canvas.add(tile, top * scale, left * scale)
-                del decoded, tile_latents, noise, lq
+                del decoded, tile, tile_latents, noise, lq  # `tile` would keep the decoded pixels alive
                 bar.update(len(indices))
                 if progress:
                     progress("tiles", done_before + indices[-1] + 1, total)
