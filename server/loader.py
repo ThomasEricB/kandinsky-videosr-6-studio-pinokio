@@ -95,6 +95,7 @@ class Settings:
     tile_batch: str = field(default_factory=lambda: _env("VSR_TILE_BATCH", "1"))
     vae_strips: str = field(default_factory=lambda: _env("VSR_VAE_STRIPS", "auto").lower())
     window: str = field(default_factory=lambda: _env("VSR_WINDOW_SECONDS", "auto").lower())
+    vram_limit: str = field(default_factory=lambda: _env("VSR_VRAM_LIMIT", "auto").lower())
     output_dir: Path = field(
         default_factory=lambda: Path(_env("VSR_OUTPUT_DIR", str(LAUNCHER_DIR / "outputs"))).expanduser().resolve()
     )
@@ -119,8 +120,30 @@ def pick_device(preference: str) -> torch.device:
     return torch.device("cpu")
 
 
+# VSR_VRAM_LIMIT in GiB, or None for all the free memory. Set by load().
+VRAM_LIMIT_GB: float | None = None
+
+
+def parse_vram_limit(text: str) -> float | None:
+    try:
+        value = float(text)
+    except ValueError:
+        return None  # auto
+    return value if value > 0 else None
+
+
 def memory_info(device: torch.device) -> tuple[float, float] | None:
-    """(free, total) GiB on the device, or None where it can't be known."""
+    """(free, total) GiB on the device, or None where it can't be known.
+
+    "Free" never exceeds VSR_VRAM_LIMIT, so everything sized from it stays under the limit.
+    """
+    info = _memory_info(device)
+    if info is None or VRAM_LIMIT_GB is None:
+        return info
+    return min(info[0], VRAM_LIMIT_GB), info[1]
+
+
+def _memory_info(device: torch.device) -> tuple[float, float] | None:
     try:
         if device.type == "cuda":
             free, total = torch.cuda.mem_get_info(device)
@@ -274,7 +297,7 @@ class LoadReport:
         if frames >= 361:
             return "a whole 15 s clip fits in one pass"
         return (f"upscaled in overlapping windows of up to {frames} frames ({frames / 24:.1f} s) "
-                "to fit this GPU's memory")
+                "to fit this GPU's memory (sized again from the free memory before every run)")
 
     def lines(self) -> list[str]:
         attention = {
@@ -287,6 +310,7 @@ class LoadReport:
             f"Attention: {attention}; tiles per pass: {self.tile_batch}"
             f"{f', KVAE decoded in {self.vae_strips} strips' if self.vae_strips > 1 else ''}",
             f"Long clips: {self.window_text()}",
+        ] + ([f"GPU memory limit: {VRAM_LIMIT_GB:g} GB (VSR_VRAM_LIMIT)"] if VRAM_LIMIT_GB is not None else []) + [
             f"Models loaded in {self.load_seconds:.1f} s",
         ] + self.notes
 
@@ -339,6 +363,57 @@ class Residency:
         yield
 
 
+def held_gb(device: torch.device) -> float:
+    """GPU memory this process's allocator holds (in use or cached), GiB."""
+    if device.type == "cuda":
+        return torch.cuda.memory_reserved(device) / GB
+    if device.type == "xpu" and hasattr(torch.xpu, "memory_reserved"):
+        return torch.xpu.memory_reserved(device) / GB
+    return 0.0
+
+
+def run_budget_gb(device: torch.device) -> float | None:
+    """GPU memory a run may use now: what is free plus what this process already holds.
+
+    Measured at the start of every run rather than once at startup, so a game or browser that
+    took VRAM in the meantime shortens the windows instead of making the run spill or fail.
+    """
+    info = memory_info(device)
+    if info is None:
+        return None
+    budget = info[0] + held_gb(device)
+    return min(budget, VRAM_LIMIT_GB) if VRAM_LIMIT_GB is not None else budget
+
+
+CAP_MARGIN_GB = 0.25  # for memory the allocator doesn't see (kernels, driver)
+
+
+def can_cap(device: torch.device) -> bool:
+    """Whether _memory_cap works here (CUDA and ROCm; XPU on recent PyTorch)."""
+    if device.type == "cuda":
+        return True
+    return device.type == "xpu" and hasattr(torch.xpu, "set_per_process_memory_fraction")
+
+
+def _memory_cap(device: torch.device, limit_gb: float | None) -> None:
+    """Make the allocator raise out-of-memory past `limit_gb` (None: no cap).
+
+    Without a cap, the NVIDIA driver on Windows does not fail an allocation the VRAM can't
+    hold: it spills it into shared system memory, which is many times slower, so a run that
+    should have been retried in shorter windows crawls instead.
+    """
+    if not can_cap(device):
+        return
+    module = torch.cuda if device.type == "cuda" else torch.xpu
+    index = device.index if device.index is not None else module.current_device()
+    total = module.get_device_properties(index).total_memory / GB
+    fraction = 1.0 if limit_gb is None else max(0.05, min(1.0, limit_gb / total))
+    try:
+        module.set_per_process_memory_fraction(fraction, index)
+    except Exception:  # noqa: BLE001 - the cap is a safeguard, not a requirement
+        pass
+
+
 def _empty_cache(device: torch.device) -> None:
     gc.collect()
     if device.type == "cuda":
@@ -351,9 +426,13 @@ def _empty_cache(device: torch.device) -> None:
 
 def load(settings: Settings | None = None):
     """Load the models for this machine. Returns (VideoSR, LoadReport)."""
+    global VRAM_LIMIT_GB
     settings = settings or Settings()
     started = time.perf_counter()
     notes: list[str] = []
+    VRAM_LIMIT_GB = parse_vram_limit(settings.vram_limit)
+    if VRAM_LIMIT_GB is None and settings.vram_limit not in ("", "auto", "0"):
+        notes.append(f"VSR_VRAM_LIMIT={settings.vram_limit!r} is not a number of GB: using all the free memory.")
 
     device = pick_device(settings.device)
     profile = settings.profile if settings.profile != "auto" else auto_profile(device)
@@ -556,17 +635,26 @@ def _oom_message(report: LoadReport) -> str:
 # --------------------------------------------------------------------------- time windows
 #
 # The latent upscaler and the transformer work on a tile's whole clip at once, so their memory
-# grows with its length: a 15 s clip needs 9-15 GB more than a 5 s one. Clips too long for the
+# grows with its length: 15 s needs 2-8 GB more than 5 s (see below). Clips too long for the
 # GPU are therefore upscaled in overlapping windows of frames, each one a short clip of its own,
 # and crossfaded where they overlap. Every window takes its slice of the same noise the whole
 # clip would get, so overlapping windows start from the same noise and agree with each other.
 
-# Peak memory PyTorch reserved for one tile of a 121- and a 361-frame clip on an RTX 5090, by
-# (profile, KVAE strips), in GiB. In between it is interpolated, below 121 extrapolated.
+# Memory one tile of a 121- and a 361-frame clip needs, by (profile, KVAE strips), in GiB, on an
+# RTX 5090 with expandable segments. In between it is interpolated, below 121 extrapolated.
+# WINDOW_PEAK_GB is the peak PyTorch reserves when nothing stops it; WINDOW_NEED_GB the smallest
+# allocator cap the clip still fits in, at the same speed and quality (binary search to 0.2 GiB).
+# The difference is optional workspace, which an uncapped run takes because it is there. Runs are
+# capped wherever the backend allows it (see _memory_cap), so those are sized from the need.
 WINDOW_PEAK_GB = {
-    ("full", 1): (23.9, 27.5), ("full", 2): (19.1, 26.5),
-    ("low", 1): (14.2, 18.0), ("low", 2): (9.6, 17.9),
-    ("minimum", 4): (6.0, 14.8),
+    ("full", 1): (23.2, 26.6), ("full", 2): (18.3, 26.6),
+    ("low", 1): (13.2, 18.0), ("low", 2): (9.6, 18.0),
+    ("minimum", 4): (5.6, 14.6),
+}
+WINDOW_NEED_GB = {
+    ("full", 1): (20.0, 20.5), ("full", 2): (17.1, 19.1),
+    ("low", 1): (10.3, 11.2), ("low", 2): (7.6, 9.2),
+    ("minimum", 4): (3.2, 10.9),
 }
 WINDOW_MARGIN_GB = 0.7
 MIN_WINDOW_FRAMES = 41  # 1.7 s; the model was trained on 121-frame (5 s) clips
@@ -587,37 +675,38 @@ def window_starts(frames: int, window: int) -> list[int]:
     return starts + [frames - window]
 
 
-def auto_window_frames(frames: int, report: LoadReport) -> int:
-    """The longest window that should fit in the GPU memory that was free at startup."""
-    if report.device.type == "cpu" or report.free_gb is None:
+def auto_window_frames(frames: int, report: LoadReport, budget_gb: float | None = None) -> int:
+    """The longest window that should fit in `budget_gb` (default: what was free at startup)."""
+    budget_gb = report.free_gb if budget_gb is None else budget_gb
+    if report.device.type == "cpu" or budget_gb is None:
         return frames
     profile = report.profile
     keys = sorted(k for k in WINDOW_PEAK_GB if k[0] == profile)
     if not keys:
         return frames
     key = (profile, report.vae_strips) if (profile, report.vae_strips) in WINDOW_PEAK_GB else keys[-1]
-    p121, p361 = WINDOW_PEAK_GB[key]
+    p121, p361 = (WINDOW_NEED_GB if can_cap(report.device) else WINDOW_PEAK_GB)[key]
     per_frame = (p361 - p121) / 240
-    budget = report.free_gb - WINDOW_MARGIN_GB
+    budget = budget_gb - WINDOW_MARGIN_GB
     fits = 121 + (budget - p121) / per_frame
     return max(MIN_WINDOW_FRAMES, min(frames, align_frames(fits)))
 
 
-def window_frames_for(frames: int, report: LoadReport) -> int:
+def window_frames_for(frames: int, report: LoadReport, budget_gb: float | None = None) -> int:
     """Frames per window: never more than the model takes in one pass (361, 15 s)."""
     from kandinsky_sr.constants import MAX_NUM_FRAMES
 
-    return min(MAX_NUM_FRAMES, _window_frames(frames, report))
+    return min(MAX_NUM_FRAMES, _window_frames(frames, report, budget_gb))
 
 
-def _window_frames(frames: int, report: LoadReport) -> int:
+def _window_frames(frames: int, report: LoadReport, budget_gb: float | None) -> int:
     setting = report.window_setting
     if setting in ("", "auto"):
-        return auto_window_frames(frames, report)
+        return auto_window_frames(frames, report, budget_gb)
     try:
         seconds = float(setting)
     except ValueError:
-        return auto_window_frames(frames, report)
+        return auto_window_frames(frames, report, budget_gb)
     if seconds <= 0:
         return frames  # 0 = always the whole clip
     return max(MIN_WINDOW_FRAMES, min(frames, align_frames(seconds * 24 + 1)))
@@ -648,6 +737,9 @@ class VideoSR:
         self.scheduler = pipe.scheduler
         self.snap = int(pipe.vae_scale_factor_spatial)
         self.tile_sizes = pipe.transformer_tile_sizes
+        # (scale, height, width) -> (window, budget GiB) a run had to fall back to after running
+        # out of memory; later clips of that size start there instead of failing again.
+        self.fitted: dict[tuple, tuple[int, float]] = {}
 
     def plan(self, height: int, width: int, resolution_scale: float, overlap: float) -> TilePlan:
         tiling_scale, pre = (2, 1.125) if resolution_scale == 2.25 else (int(resolution_scale), 1.0)
@@ -718,18 +810,28 @@ class VideoSR:
 
         if resolution_scale not in (2, 2.25, 4):
             raise ValueError(f"resolution_scale must be 2, 2.25 or 4, not {resolution_scale}")
-        window = window_frames_for(video.shape[0], self.report)
+        budget = run_budget_gb(self.device)
+        window = window_frames_for(video.shape[0], self.report, budget)
+        key = (float(resolution_scale), *video.shape[-2:])
+        fitted = self.fitted.get(key)
+        if fitted and window > fitted[0] and (budget or 0) <= fitted[1] + 1:
+            window = fitted[0]  # this size ran out of memory before with as much to spare
+        if budget is not None and can_cap(self.device):
+            _memory_cap(self.device, budget - CAP_MARGIN_GB)
         collected: dict[str, torch.Tensor] = {}
         if sink is None:
             def sink(chunk: torch.Tensor, first: int) -> None:  # noqa: F811 - collect the whole result
                 if "out" not in collected:
                     collected["out"] = torch.empty((3, video.shape[0], *chunk.shape[-2:]), dtype=torch.uint8)
                 collected["out"][:, first:first + chunk.shape[1]] = chunk
+        retried = False
         try:
             while True:
                 try:
                     self._upscale(video, float(resolution_scale), seed, overlap, progress, source_padding,
                                   tqdm, window, sink)
+                    if retried:
+                        self.fitted[key] = (window, budget or 0)
                     return collected.get("out")
                 except Exception as error:
                     if not _is_oom(error):
@@ -740,8 +842,9 @@ class VideoSR:
                 if retry is None:
                     raise OutOfMemory(_oom_message(self.report))
                 log(f"  ran out of GPU memory; retrying in windows of {retry} frames ({retry / 24:.1f} s)")
-                window = retry
+                window, retried = retry, True
         finally:
+            _memory_cap(self.device, None)
             _empty_cache(self.device)
 
     def _upscale(self, video, resolution_scale, seed, overlap, progress, source_padding, tqdm, window, sink):

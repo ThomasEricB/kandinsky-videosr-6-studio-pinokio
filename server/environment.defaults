@@ -40,14 +40,26 @@ VSR_VAE_STRIPS=auto
 #
 # VSR_WINDOW_SECONDS: how long clips are split over time.
 #   auto  the whole clip in one pass when the GPU has room for it, otherwise overlapping
-#         windows as long as fit (a 15 s clip needs 9-15 GB more than a 5 s one); the
+#         windows as long as fit (15 s needs 9.2 GB in low, 10.9 GB in minimum); the
 #         windows are crossfaded and start from the same noise, so the joins don't show
 #   5     windows of about 5 s (any number of seconds, at least 1.7)
 #   0     always the whole clip in one pass
-# If a window still runs out of memory, it is retried with shorter ones.
+# The windows are sized from the GPU memory free when each run starts, and a run never
+# takes more than that: past it, the window is retried shorter (and later clips of that
+# size start shorter) instead of spilling into shared system memory, as the NVIDIA driver
+# on Windows would.
 #
 #####################################################################################
 VSR_WINDOW_SECONDS=auto
+
+#####################################################################################
+#
+# VSR_VRAM_LIMIT: the most GPU memory this app may use, in GB, e.g. 8 to keep the rest
+# free for a game or another app. auto = all the memory that is free. The profile, the
+# KVAE strips and the windows are all chosen to fit it.
+#
+#####################################################################################
+VSR_VRAM_LIMIT=auto
 
 #####################################################################################
 #

@@ -50,16 +50,26 @@ so the same profile needs less memory on a smaller card:
 
 The first run after each start adds about a minute for compiling the attention kernels.
 
-**Long clips on small GPUs.** The model works on a tile's whole clip at once, and its latent
-upscaler and transformer grow with the clip length: a 15 s clip peaks at 26.5 GB in `full`,
-17.9 GB in `low` and 14.8 GB in `minimum`. When the GPU has no room for that, the clip is
-upscaled in overlapping time windows that fit (5 s on a 12 GB card, about 4.7 s on an 8 GB
-one), crossfaded over about a second where they meet. Every window takes its slice of the
-same noise the whole clip would get, so neighbouring windows agree. On a 15 s test clip the
-windowed result differed from the whole-clip one exactly as much as two seeds differ from
-each other (32.5 dB), with no jump at the joins. On a simulated 8 GB card the 15 s clip ran
-in 6.2 GB. Windows cost some time, since the overlaps are computed twice (53 s instead of
-39 s here), and a window that still runs out of memory is retried with shorter ones.
+**Long clips on small GPUs.** The model works on a tile's whole clip at once, so its memory
+grows with the clip length. Every run is capped at the GPU memory that is free when it
+starts, which does not slow it down: left uncapped, PyTorch also takes optional workspace
+just because it is there (the uncapped 5 s peaks above). Within the cap, a whole 15 s clip
+needs 9.2 GB in `low` and 10.9 GB in `minimum`, against 7.6 and 3.2 GB for 5 s, so a 12 GB
+card upscales 15 s in one pass. When the GPU has no room for that, the clip is upscaled in
+overlapping time windows that fit (10 s on an 8 GB card in `minimum`), crossfaded over about
+a second where they meet. Every window takes its slice of the same noise the whole clip
+would get, so neighbouring windows agree: on a 15 s test clip the windowed result differed
+from the whole-clip one exactly as much as two seeds differ from each other (32.5 dB), with
+no jump at the joins. Windows cost some time, since the overlaps are computed twice (53 s
+instead of 39 s here).
+
+If a window still runs out of memory, it is retried shorter, and later clips of the same
+size start at the window that worked. The cap is also what makes that happen on Windows,
+where the NVIDIA driver would otherwise quietly spill into shared system memory, many times
+slower, instead of reporting it. Memory does not grow with the size of the source either:
+the clip is encoded one KVAE segment at a time and each tile waits in system RAM until its
+turn, so a 1280x720 source peaks within 1 GB of a 384x256 one. `VSR_VRAM_LIMIT` caps the
+app at a number of GB, to keep the rest for something else.
 Time grows with the output area: ×4 has 25 tiles where ×2 has 9.
 
 **Tested so far:** Linux + RTX 5090 (driver 620, CUDA 13.0) with every GPU profile, and the
@@ -125,6 +135,7 @@ On Apple Silicon, memory is shared, so `low` and `minimum` would save nothing; t
 | `VSR_ATTENTION` | `auto` `flex` `sparse` | `auto` (`flex` where Triton works) |
 | `VSR_VAE_STRIPS` | `auto` or 1–8 | `auto` (1 if the GPU has room, else 2; 4 in `minimum`) |
 | `VSR_WINDOW_SECONDS` | `auto`, `0` (whole clip) or seconds per window | `auto` (whole clip if it fits) |
+| `VSR_VRAM_LIMIT` | `auto` or the most GPU memory to use, in GB | `auto` (all the free memory) |
 | `VSR_TILE_BATCH` | tiles per transformer pass | `1` |
 | `VSR_OUTPUT_DIR` | a folder | `outputs/` |
 
@@ -202,7 +213,8 @@ curl -sN $URL/gradio_api/call/upscale/$ID
 - **"Ran out of GPU memory"**: start with the next lower profile (the message says which).
   Long clips already fall back to shorter windows on their own; this message means even the
   shortest window (1.7 s) did not fit.
-  Other GPU apps running at the same time count against the free memory `auto` sees at startup.
+  Other GPU apps running at the same time count against the free memory: the profile is
+  picked from what is free at startup, the windows from what is free when each run starts.
 - **"Flex attention did not compile"** at startup: Triton can't build kernels on this machine,
   so the slower Triton-free attention is used. On Windows, reinstall (it installs `triton-windows`).
 - **Very slow on a GPU**: check the System tab. `Attention: block-sparse SDPA` is the
