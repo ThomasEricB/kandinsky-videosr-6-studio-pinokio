@@ -10,6 +10,7 @@ which picks the device and memory profile.
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import functools
 import random
 import re
@@ -86,34 +87,66 @@ def result_name(source: Path, scale: float, seed: int) -> str:
 
 
 def process_file(sr: loader.VideoSR, source: Path, target: Path, scale: float, seed: int, overlap: float,
-                 delivery: str, progress=None) -> dict:
-    """Upscale one video file to `target`. Returns what the Space's result panel shows."""
+                 delivery: str, progress=None, no_limit: bool = False) -> dict:
+    """Upscale one video file to `target`. Returns what the Space's result panel shows.
+
+    With `no_limit` the whole video is upscaled (in windows of at most 15 s) and written to
+    disk as its frames are finished, so its length is limited by time, not by RAM.
+    """
     from kandinsky_sr.pipeline.output_resize import resize_to_target, resolve_target_hw
     from sr_demo.media import comparison_pair
 
     started = time.perf_counter()
-    video, fps, source_frames, truncated = loader.read_clip(source)
+    video, fps, source_frames, truncated = loader.read_clip(source, no_limit=no_limit)
     height, width = video.shape[-2:]
-    loader.log(f"▶ {source.name}: {width}×{height}, {video.shape[0]} frames at {fps} fps, ×{scale:g}, seed {seed}")
+    loader.log(f"▶ {source.name}: {width}×{height}, {video.shape[0]} frames at {fps} fps "
+               f"({video.shape[0] / fps:.1f} s), ×{scale:g}, seed {seed}")
     reset_peak(sr.device)
-    frames = sr.upscale(video, scale, seed=seed, overlap=overlap, progress=progress)
-    target_hw = resolve_target_hw(delivery if delivery and delivery != "none" else None, tuple(frames.shape[-2:]))
-    if target_hw is not None:
-        frames = resize_to_target(frames, target_hw)
-    loader.save_clip(frames, target, fps, source)
+    delivery = delivery if delivery and delivery != "none" else None
+
+    def downscale(frames: torch.Tensor) -> torch.Tensor:
+        target_hw = resolve_target_hw(delivery, tuple(frames.shape[-2:]))
+        return resize_to_target(frames, target_hw) if target_hw is not None else frames
+
+    middle = video.shape[0] // 2
+    if no_limit:
+        loader.log(f"  streaming to {target}")
+        writer = loader.VideoWriter(target, fps, source, transform=downscale)
+        kept: dict[str, torch.Tensor] = {}
+
+        def sink(chunk: torch.Tensor, first: int) -> None:
+            if first <= middle < first + chunk.shape[1]:
+                kept["middle"] = chunk[:, middle - first:middle - first + 1].clone()
+            writer.write(chunk, first)
+
+        try:
+            sr.upscale(video, scale, seed=seed, overlap=overlap, progress=progress, sink=sink)
+            writer.close()
+        except BaseException:
+            writer.abort()
+            raise
+        sr_middle = downscale(kept["middle"])
+        out_h, out_w = writer.size
+        frame_count = writer.written
+    else:
+        frames = downscale(sr.upscale(video, scale, seed=seed, overlap=overlap, progress=progress))
+        loader.save_clip(frames, target, fps, source)
+        sr_middle = frames[:, middle:middle + 1]
+        out_h, out_w = frames.shape[2], frames.shape[3]
+        frame_count = frames.shape[1]
     seconds = time.perf_counter() - started
-    loader.log(f"✔ Saved {target} ({frames.shape[3]}×{frames.shape[2]}, {seconds:.0f} s)")
+    loader.log(f"✔ Saved {target} ({out_w}×{out_h}, {frame_count} frames, {seconds:.0f} s)")
     return {
         "output_path": target,
         "input_hw": (int(height), int(width)),
-        "output_hw": (int(frames.shape[2]), int(frames.shape[3])),
+        "output_hw": (int(out_h), int(out_w)),
         "source_frames": source_frames,
-        "frames": int(frames.shape[1]),
+        "frames": int(frame_count),
         "fps": fps,
         "seconds": seconds,
         "truncated": truncated,
         "peak_memory_gib": peak_memory_gib(sr.device),
-        "comparison": comparison_pair(video, frames),
+        "comparison": comparison_pair(video[middle:middle + 1], sr_middle),
     }
 
 
@@ -145,6 +178,19 @@ def seed_controls(number_cls=None, **number_kwargs) -> tuple[gr.Checkbox, gr.Num
     return randomize, seed
 
 
+# The Upscale tab's "No 15 s limit" box, handed from the event wrapper to upscale_local(),
+# which the Space's own handler calls with fixed arguments.
+NO_LENGTH_LIMIT = contextvars.ContextVar("no_length_limit", default=False)
+
+
+def no_limit_control() -> gr.Checkbox:
+    return gr.Checkbox(
+        value=False, label="No 15 s limit (stream long videos to disk)",
+        info="Upscale the whole video, however long, in windows of up to 15 s (the most the model "
+             "takes at once), writing the result to disk as it goes. The source is held in RAM: about "
+             "1.2 GB per minute at 768×512.")
+
+
 @contextlib.contextmanager
 def random_seed_in_space_ui(found: list):
     """While the Space builds its UI, put seed_controls() where it creates its "Seed" field.
@@ -152,7 +198,7 @@ def random_seed_in_space_ui(found: list):
     The Space's sr_demo/ui.py stays unmodified (Update git-pulls it), so its gr.Number call
     for the seed is intercepted instead.
     """
-    original = gr.Number
+    original, original_dropdown = gr.Number, gr.Dropdown
 
     def number(*args, **kwargs):
         if kwargs.get("label") == "Seed" and not args and not found:
@@ -160,19 +206,26 @@ def random_seed_in_space_ui(found: list):
             return found[-1][1]
         return original(*args, **kwargs)
 
-    gr.Number = number
+    def dropdown(*args, **kwargs):
+        made = original_dropdown(*args, **kwargs)
+        if kwargs.get("label") == "Downscale the result to" and len(found) == 1:
+            found.append(no_limit_control())
+        return made
+
+    gr.Number, gr.Dropdown = number, dropdown
     try:
         yield
     finally:
-        gr.Number = original
+        gr.Number, gr.Dropdown = original, original_dropdown
 
 
-def wire_random_seed(blocks: gr.Blocks, randomize: gr.Checkbox, seed: gr.Number) -> bool:
-    """Feed the checkbox to the Space's Upscale event and show the seed it used.
+def wire_local_controls(blocks: gr.Blocks, randomize: gr.Checkbox, seed: gr.Number,
+                        no_limit: gr.Checkbox | None) -> bool:
+    """Feed the added controls to the Space's Upscale event and show the seed it used.
 
-    The event's inputs are (video, scale, seed, overlap, target); the checkbox becomes a
-    sixth input and the seed field an extra output. Returns False, leaving the event as it
-    is, if a Space update changed that layout.
+    The event's inputs are (video, scale, seed, overlap, target); the Random seed and No 15 s
+    limit boxes become a sixth and seventh input, and the seed field an extra output. Returns
+    False, leaving the event as it is, if a Space update changed that layout.
     """
     for block_fn in blocks.fns.values():
         if block_fn.fn is None or seed not in block_fn.inputs:
@@ -181,14 +234,21 @@ def wire_random_seed(blocks: gr.Blocks, randomize: gr.Checkbox, seed: gr.Number)
             return False
         original = block_fn.fn
 
-        # Parameter names are the API's: /upscale(video, scale, seed, overlap, target, random_seed).
-        def upscale(video, scale, seed, overlap, target, random_seed=True,
+        # Parameter names are the API's:
+        # /upscale(video, scale, seed, overlap, target, random_seed, no_length_limit).
+        def upscale(video, scale, seed, overlap, target, random_seed=True, no_length_limit=False,
                     progress: gr.Progress = gr.Progress()):  # noqa: B008
             seed = new_seed() if random_seed else int(seed or 0)
-            return (*original(video, scale, seed, overlap, target, progress=progress), seed)
+            token = NO_LENGTH_LIMIT.set(bool(no_length_limit))
+            try:
+                return (*original(video, scale, seed, overlap, target, progress=progress), seed)
+            finally:
+                NO_LENGTH_LIMIT.reset(token)
 
         block_fn.fn = upscale
         block_fn.inputs.append(randomize)
+        if no_limit is not None:
+            block_fn.inputs.append(no_limit)
         block_fn.outputs.append(seed)
         return True
     return False
@@ -223,10 +283,12 @@ def adapt_space_ui(ui) -> None:
     logger.disable("sr_demo")
     space_stats_html, space_how_it_works = ui.stats_html, ui.how_it_works_html
     ui.stats_html = lambda result: space_stats_html(result).replace(
-        "(the model's 5 s budget)", "(the model's 15 s limit)")
+        "(the model's 5 s budget)", "(the model's 15 s limit; tick <i>No 15 s limit</i> in Advanced settings "
+        "for the whole video)")
     ui.how_it_works_html = lambda assets_url: space_how_it_works(assets_url).replace(
         "only the first 121 frames (5 s) are processed",
-        "only the first 361 frames (15 s) are processed, the most the model's temporal positions cover")
+        "only the first 361 frames (15 s) are processed, the most the model's temporal positions cover, "
+        "unless <i>No 15 s limit</i> is ticked: then longer videos are upscaled in overlapping 15 s windows")
     ui.speed_html = lambda: LOCAL_SPEED_HTML
     space_header = ui.header_html
     ui.header_html = lambda *args, **kwargs: space_header(*args, **kwargs).replace(
@@ -238,7 +300,7 @@ def adapt_space_labels(blocks: gr.Blocks) -> None:
     for block in blocks.blocks.values():
         label = getattr(block, "label", None) or ""
         if isinstance(block, gr.Video) and label.startswith("Low-resolution video"):
-            block.label = "Low-resolution video (up to 15 s; resampled to 24 fps)"
+            block.label = "Low-resolution video (up to 15 s, or any length with No 15 s limit; resampled to 24 fps)"
         elif isinstance(block, gr.Radio) and label == "Upscale factor":
             block.info = ("×2 ≈ 2 min, ×4 ≈ 5 min for a 5 s 768×512 clip on an RTX 5090; "
                           "see Speed below")
@@ -265,7 +327,8 @@ def make_upscale(sr: loader.VideoSR, settings: loader.Settings):
         stamp = time.strftime("%Y%m%d-%H%M%S")
         path = loader.unique(settings.output_dir / f"{stamp}_{result_name(source, scale, seed)}")
         try:
-            return SRResult(**process_file(sr, source, path, scale, seed, float(overlap), target, report))
+            return SRResult(**process_file(sr, source, path, scale, seed, float(overlap), target, report,
+                                           no_limit=NO_LENGTH_LIMIT.get()))
         except loader.OutOfMemory as error:
             loader.log(f"✖ Failed - {error}")
             raise gr.Error(str(error), print_exception=False) from error
@@ -452,6 +515,7 @@ def batch_tab(sr: loader.VideoSR, settings: loader.Settings) -> None:
                 overlap = gr.Slider(0.0, 0.5, value=0.20, step=0.05, label="Tile overlap",
                                     info="Fraction of the tile size")
                 target = gr.Dropdown(TARGET_CHOICES, value="none", label="Downscale the result to")
+                no_limit = no_limit_control()
             output = gr.Textbox(label="Output folder", value=str(default_out))
             overwrite = gr.Checkbox(label="Overwrite results that already exist", value=False)
             with gr.Row():
@@ -473,7 +537,7 @@ def batch_tab(sr: loader.VideoSR, settings: loader.Settings) -> None:
     clear.click(lambda: ("", None), None, [paths, files], queue=False, api_visibility="private")
 
     def go(uploaded, paths_text, scale_value, seed_value, overlap_value, target_value, output_text,
-           overwrite_value, subfolders_value=False, random_seed=True,
+           overwrite_value, subfolders_value=False, random_seed=True, no_length_limit=False,
            progress: gr.Progress = gr.Progress()):  # noqa: B008
         scale_value = float(scale_value)
         seed_value = None if random_seed else int(seed_value or 0)
@@ -519,7 +583,7 @@ def batch_tab(sr: loader.VideoSR, settings: loader.Settings) -> None:
 
             try:
                 result = process_file(sr, source, target_path, scale_value, video_seed, float(overlap_value),
-                                      target_value, report)
+                                      target_value, report, no_limit=bool(no_length_limit))
                 counts["written"] += 1
                 for old in earlier:  # overwrite on: the new result replaces those of earlier runs
                     old.unlink(missing_ok=True)
@@ -546,7 +610,8 @@ def batch_tab(sr: loader.VideoSR, settings: loader.Settings) -> None:
         yield "\n".join(lines), done[-24:]
 
     event = run.click(
-        go, [files, paths, scale, seed, overlap, target, output, overwrite, subfolders, randomize], [log, gallery],
+        go, [files, paths, scale, seed, overlap, target, output, overwrite, subfolders, randomize, no_limit],
+        [log, gallery],
         api_name="batch",
     )
     stop.click(None, cancels=[event], queue=False, api_visibility="private")
@@ -588,7 +653,8 @@ def main() -> None:
     found: list = []
     with random_seed_in_space_ui(found):
         upscale = ui.build_demo(EngineState(), space_settings)
-    if not (found and wire_random_seed(upscale, *found[0])):
+    no_limit = found[1] if len(found) > 1 else None
+    if not (found and wire_local_controls(upscale, *found[0], no_limit)):
         loader.log("⚠ The Space's UI changed: the Random seed option is not available on the Upscale tab")
     adapt_space_labels(upscale)
     log_failures(upscale)

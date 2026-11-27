@@ -72,13 +72,25 @@ but haven't been run yet. Reports are welcome.
    `https://github.com/ThomasEricB/kandinsky-videosr-6-studio-pinokio`.
    Then click **Install**, then **Start**. The web UI opens once the models have loaded.
 2. Drop a video, pick ×2, ×2.25 or ×4, and press **Upscale**. Clips longer than 15 s are
-   cut to the first 15 s. The **Advanced settings** set the seed, the tile overlap and an
+   cut to the first 15 s, unless **No 15 s limit** is ticked (see *Videos longer than 15 s*). The **Advanced settings** set the seed, the tile overlap and an
    optional downscale of the result to HD, Full HD or 2K.
 
    Every run uses a new random seed, shown in the **Seed** field afterwards and in the file
    name. To repeat a result, untick **Random seed**: the field keeps the last run's seed,
    which reproduces that result exactly, or type any other seed.
 3. Results are saved in `outputs/` (menu: **Open outputs**).
+
+### Videos longer than 15 s
+
+The model takes at most 15 s in one pass. Tick **No 15 s limit** (in **Advanced settings**
+on the Upscale tab, and on the Batch tab) to upscale a whole video of any length: it is done
+in overlapping windows of up to 15 s, crossfaded where they meet (see *Long clips on small
+GPUs*), and written to disk as its frames are finished, sound included. So the result never
+has to fit in RAM; a 40 s test clip ran with no more RAM than a 5 s one. The low-resolution
+source is still read into RAM first, about 1.2 GB per minute at 768×512 (less for smaller
+sources). Time grows with the length. On an RTX 5090 each 15 s window of one 768×512 output
+tile took about 40 s, so ×2 of a 768×512 video (9 tiles) comes to about 6 minutes per 15 s, or
+roughly 25 minutes per minute of video (an estimate from those measurements).
 
 ### Batch mode
 
@@ -125,11 +137,12 @@ The app is a Gradio server. When it's running, Pinokio shows its URL (normally
 
 | Endpoint | Inputs | Returns |
 |---|---|---|
-| `/upscale` | `video`, `scale` (`"2"`, `"2.25"` or `"4"`), `seed`, `overlap` (0–0.5), `target` (`"none"`, `"hd"`, `"fullhd"`, `"2k"`), `random_seed` | `[video, stats_html, [bicubic_frame, sr_frame], seed_used]` |
-| `/batch` | `files` (uploads, list), `paths` (folders/files on the app's machine, one per line), `scale`, `seed`, `overlap`, `target`, `output_folder` (`""` = default), `overwrite`, `subfolders`, `random_seed` | `[log_markdown, gallery]` |
+| `/upscale` | `video`, `scale` (`"2"`, `"2.25"` or `"4"`), `seed`, `overlap` (0–0.5), `target` (`"none"`, `"hd"`, `"fullhd"`, `"2k"`), `random_seed`, `no_length_limit` | `[video, stats_html, [bicubic_frame, sr_frame], seed_used]` |
+| `/batch` | `files` (uploads, list), `paths` (folders/files on the app's machine, one per line), `scale`, `seed`, `overlap`, `target`, `output_folder` (`""` = default), `overwrite`, `subfolders`, `random_seed`, `no_length_limit` | `[log_markdown, gallery]` |
 
 `random_seed` defaults to `true`, like the checkbox: `seed` is then ignored and a new one is
-drawn every call. Pass `false` to use `seed`.
+drawn every call. Pass `false` to use `seed`. `no_length_limit` defaults to `false` (cut at 15 s); pass
+`true` to upscale the whole video, streamed to disk.
 
 Every `/upscale` call is also saved to `outputs/`. Calls are queued and run one at a time.
 

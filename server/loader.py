@@ -28,6 +28,7 @@ Settings come from environment variables (Pinokio's ENVIRONMENT file or the Star
 
 from __future__ import annotations
 
+import contextlib
 import gc
 import importlib.util
 import logging
@@ -603,6 +604,13 @@ def auto_window_frames(frames: int, report: LoadReport) -> int:
 
 
 def window_frames_for(frames: int, report: LoadReport) -> int:
+    """Frames per window: never more than the model takes in one pass (361, 15 s)."""
+    from kandinsky_sr.constants import MAX_NUM_FRAMES
+
+    return min(MAX_NUM_FRAMES, _window_frames(frames, report))
+
+
+def _window_frames(frames: int, report: LoadReport) -> int:
     setting = report.window_setting
     if setting in ("", "auto"):
         return auto_window_frames(frames, report)
@@ -680,19 +688,31 @@ class VideoSR:
         return parts[0] if len(parts) == 1 else blend_spatial_decode(parts, spans, width, VAE_STRIP_OVERLAP)
 
     def upscale(self, video: torch.Tensor, resolution_scale: float, seed: int = 42, overlap: float = 0.2,
-                progress: ProgressHook | None = None) -> torch.Tensor:
-        """Super-resolve a (T, 3, H, W) uint8 clip with 1 + 4k frames. Returns (3, T, H', W') uint8."""
+                progress: ProgressHook | None = None, sink: Callable | None = None) -> torch.Tensor | None:
+        """Super-resolve a (T, 3, H, W) uint8 clip with 1 + 8k frames.
+
+        Returns (3, T, H', W') uint8, or, with a `sink`, hands it finished frames as they are
+        ready, `sink(frames (3, n, H', W') uint8, index of the first)`, and returns None. A
+        retry after running out of memory hands over its frames from the start again.
+        """
         from kandinsky_sr.pipeline.source_padding import source_padding
         from tqdm.auto import tqdm
 
         if resolution_scale not in (2, 2.25, 4):
             raise ValueError(f"resolution_scale must be 2, 2.25 or 4, not {resolution_scale}")
         window = window_frames_for(video.shape[0], self.report)
+        collected: dict[str, torch.Tensor] = {}
+        if sink is None:
+            def sink(chunk: torch.Tensor, first: int) -> None:  # noqa: F811 - collect the whole result
+                if "out" not in collected:
+                    collected["out"] = torch.empty((3, video.shape[0], *chunk.shape[-2:]), dtype=torch.uint8)
+                collected["out"][:, first:first + chunk.shape[1]] = chunk
         try:
             while True:
                 try:
-                    return self._upscale(video, float(resolution_scale), seed, overlap, progress, source_padding,
-                                         tqdm, window)
+                    self._upscale(video, float(resolution_scale), seed, overlap, progress, source_padding,
+                                  tqdm, window, sink)
+                    return collected.get("out")
                 except Exception as error:
                     if not _is_oom(error):
                         raise
@@ -706,7 +726,7 @@ class VideoSR:
         finally:
             _empty_cache(self.device)
 
-    def _upscale(self, video, resolution_scale, seed, overlap, progress, source_padding, tqdm, window):
+    def _upscale(self, video, resolution_scale, seed, overlap, progress, source_padding, tqdm, window, sink):
         frames, _, height, width = video.shape
         plan = self.plan(height, width, resolution_scale, overlap)
         if plan.pre_upscale != 1.0:
@@ -733,7 +753,6 @@ class VideoSR:
             + (f", in {len(starts)} windows of {window} frames ({window / 24:.1f} s)" if len(starts) > 1 else ""))
 
         out_h, out_w = height * scale, width * scale
-        result = torch.empty((3, frames, out_h, out_w), dtype=torch.uint8) if len(starts) > 1 else None
         # Each tile's noise for the whole clip, drawn in tile order the first time it is needed;
         # every window takes its latent frames from it.
         generator = torch.Generator("cpu").manual_seed(int(seed))  # same noise on every device
@@ -742,7 +761,9 @@ class VideoSR:
         total = tiles * len(starts)
         bar = tqdm(total=total, unit="tile", desc="  tiles", file=sys.stdout, dynamic_ncols=True, mininterval=1)
         try:
-            previous_end = 0
+            # Frames from `pending_start` on may still be crossfaded with the next window; the ones
+            # before the next window's start are final and go to the sink.
+            pending, pending_start, previous_end = None, 0, 0
             for number, start in enumerate(starts):
                 if len(starts) > 1:
                     bar_log(bar, f"  window {number + 1}/{len(starts)}: frames {start + 1}-{start + window}")
@@ -750,12 +771,19 @@ class VideoSR:
                     video[start:start + window], plan, scale, generator, clip_noise, latent_frames, start // 4,
                     bar, progress, number * tiles, total)
                 part = part[:, :, :out_h, :out_w]
-                if result is None:
-                    return part
-                blend_window(result, part, start, previous_end)
-                previous_end = start + window
+                if pending is None:
+                    pending, pending_start = part, start
+                else:
+                    shared = previous_end - start
+                    offset = start - pending_start
+                    crossfade(pending[:, offset:offset + shared], part[:, :shared])
+                    pending = torch.cat([pending, part[:, shared:]], dim=1)
+                previous_end = start + part.shape[1]
+                final_until = starts[number + 1] if number + 1 < len(starts) else previous_end
+                sink(pending[:, :final_until - pending_start], pending_start)
+                pending = pending[:, final_until - pending_start:].clone()
+                pending_start = final_until
                 del part
-            return result
         finally:
             bar.close()
 
@@ -829,24 +857,23 @@ def bar_log(bar, message: str) -> None:
     sys.stdout.flush()
 
 
-def blend_window(result: torch.Tensor, part: torch.Tensor, start: int, previous_end: int) -> None:
-    """Write a window into the result, crossfading the frames it shares with the previous one."""
-    overlap = max(0, previous_end - start)
-    for first in range(0, overlap, 16):  # frame chunks keep the float temporaries small
-        last = min(first + 16, overlap)
-        weight = torch.arange(first + 1, last + 1, dtype=torch.float32) / (overlap + 1)
-        weight = weight.view(1, -1, 1, 1)
-        old = result[:, start + first:start + last].float()
-        new = part[:, first:last].float()
-        result[:, start + first:start + last] = (old * (1 - weight) + new * weight).round_().to(torch.uint8)
-    result[:, start + overlap:start + part.shape[1]] = part[:, overlap:]
+def crossfade(old: torch.Tensor, new: torch.Tensor) -> None:
+    """Fade `old` (3, n, H, W) uint8 into `new` over its n frames, in place."""
+    count = old.shape[1]
+    for first in range(0, count, 16):  # frame chunks keep the float temporaries small
+        last = min(first + 16, count)
+        weight = (torch.arange(first + 1, last + 1, dtype=torch.float32) / (count + 1)).view(1, -1, 1, 1)
+        mixed = old[:, first:last].float() * (1 - weight) + new[:, first:last].float() * weight
+        old[:, first:last] = mixed.round_().to(torch.uint8)
 
 
 # --------------------------------------------------------------------------- files
 
 
-def read_clip(path: Path, max_frames: int | None = None) -> tuple[torch.Tensor, int, int, bool]:
+def read_clip(path: Path, max_frames: int | None = None, no_limit: bool = False) -> tuple[torch.Tensor, int, int, bool]:
     """Decode, resample to 24 fps and cut to 1 + 8k frames, as the Space does.
+
+    The cut is to the model's 15 s unless `no_limit`; longer clips are then upscaled in windows.
 
     Returns (video [T, 3, H, W] uint8, fps, source frame count, truncated).
     """
@@ -856,8 +883,11 @@ def read_clip(path: Path, max_frames: int | None = None) -> tuple[torch.Tensor, 
     video, src_fps = read_video_tchw_uint8(path)
     source_frames = int(video.shape[0])
     video, fps = resample_to_target_fps(video, src_fps)
-    limit = min(MAX_NUM_FRAMES, max_frames) if max_frames else MAX_NUM_FRAMES
-    truncated = video.shape[0] > limit
+    if no_limit:
+        limit = max_frames or 0  # 0: no cap, only the 1 + 8k alignment
+    else:
+        limit = min(MAX_NUM_FRAMES, max_frames) if max_frames else MAX_NUM_FRAMES
+    truncated = 0 < limit < video.shape[0]
     video = clip_to_aligned_frames(video, limit)
     if video.shape[0] < 1:
         raise ValueError(f"{path.name} has no frames")
@@ -875,6 +905,108 @@ def save_clip(frames: torch.Tensor, path: Path, fps: int, source: Path | None) -
     except Exception as error:  # noqa: BLE001 - a source whose audio can't be read still gets its video
         log(f"  audio passthrough failed ({describe_error(error)}); saving the video without sound")
         return mux_video_audio(frames, None, path, fps=fps, source_video=None)
+
+
+class VideoWriter:
+    """An mp4 written chunk by chunk as frames are finished, so long results never sit in RAM.
+
+    Same encoding as the package's mux_video_audio: H.264 (libx264, CRF 18, yuv420p) and the
+    source's audio as AAC, mono 44.1 kHz, cut to the video's length. The audio is written
+    alongside the video it belongs to. Frames handed over again (a retry after running out of
+    memory starts from the first frame) are skipped. `transform` maps each chunk before
+    encoding (the optional downscale).
+    """
+
+    AUDIO_RATE = 44100
+
+    def __init__(self, path: Path, fps: int, source: Path | None = None,
+                 transform: Callable[[torch.Tensor], torch.Tensor] | None = None) -> None:
+        import av
+        from kandinsky_sr.core.algo.mux import extract_audio_from_video
+
+        self.av = av
+        self.path = path
+        self.fps = fps
+        self.transform = transform
+        self.written = 0
+        self.size: tuple[int, int] | None = None
+        self.audio = None
+        if source is not None:
+            try:
+                self.audio = extract_audio_from_video(source, self.AUDIO_RATE)
+            except Exception as error:  # noqa: BLE001 - a source whose audio can't be read still gets its video
+                log(f"  audio passthrough failed ({describe_error(error)}); saving the video without sound")
+        self.audio_done = 0
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.container = av.open(str(path), mode="w")
+        self.video_stream = None
+        self.audio_stream = None
+
+    def _open_streams(self, height: int, width: int) -> None:
+        self.video_stream = self.container.add_stream("libx264", rate=self.fps)
+        self.video_stream.width, self.video_stream.height = width, height
+        self.video_stream.pix_fmt = "yuv420p"
+        self.video_stream.options = {"crf": "18"}
+        if self.audio is not None:
+            self.audio_stream = self.container.add_stream("aac", rate=self.AUDIO_RATE)
+            self.audio_stream.layout = "mono"
+            self.audio_stream.bit_rate = 192_000
+
+    def write(self, chunk: torch.Tensor, first: int) -> None:
+        """chunk: (3, n, H, W) uint8 frames starting at frame `first`."""
+        from fractions import Fraction
+
+        skip = self.written - first
+        if skip >= chunk.shape[1]:
+            return
+        if skip > 0:
+            chunk = chunk[:, skip:]
+        if self.transform is not None:
+            chunk = self.transform(chunk)
+        if self.video_stream is None:
+            self._open_streams(*chunk.shape[-2:])
+            self.size = (int(chunk.shape[-2]), int(chunk.shape[-1]))
+        for frame_np in chunk.permute(1, 2, 3, 0).contiguous().numpy():
+            frame = self.av.VideoFrame.from_ndarray(frame_np, format="rgb24")
+            frame.pts = self.written
+            frame.time_base = Fraction(1, self.fps)
+            for packet in self.video_stream.encode(frame):
+                self.container.mux(packet)
+            self.written += 1
+        self._write_audio(round(self.written / self.fps * self.AUDIO_RATE))
+
+    def _write_audio(self, until: int) -> None:
+        from fractions import Fraction
+
+        if self.audio_stream is None:
+            return
+        until = min(until, len(self.audio))
+        if until <= self.audio_done:
+            return
+        samples = self.audio[self.audio_done:until]
+        frame = self.av.AudioFrame.from_ndarray(samples[np.newaxis, :], format="fltp", layout="mono")
+        frame.sample_rate = self.AUDIO_RATE
+        frame.pts = self.audio_done
+        frame.time_base = Fraction(1, self.AUDIO_RATE)
+        for packet in self.audio_stream.encode(frame):
+            self.container.mux(packet)
+        self.audio_done = until
+
+    def close(self) -> Path:
+        if self.video_stream is not None:
+            for packet in self.video_stream.encode():
+                self.container.mux(packet)
+        if self.audio_stream is not None:
+            for packet in self.audio_stream.encode():
+                self.container.mux(packet)
+        self.container.close()
+        return self.path
+
+    def abort(self) -> None:
+        """Close and delete an unfinished file."""
+        with contextlib.suppress(Exception):
+            self.container.close()
+        self.path.unlink(missing_ok=True)
 
 
 def unique(path: Path) -> Path:
