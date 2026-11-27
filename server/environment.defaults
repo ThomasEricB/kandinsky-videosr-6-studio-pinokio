@@ -1,0 +1,51 @@
+#####################################################################################
+#
+# VSR_PROFILE: how the models are placed in memory. A profile picked from the
+# "Start with memory profile" menu overrides this for that run.
+#   auto      full if enough GPU memory is free, otherwise low, otherwise minimum
+#   full      24 GB+ GPUs: all models on the GPU, fastest
+#   low       12 GB+ GPUs: one model on the GPU at a time. Needs ~16 GB free system RAM.
+#   minimum   8 GB+ GPUs: weights streamed from system RAM, KVAE decoded in strips
+#   cpu       no GPU (hours per clip)
+#
+#####################################################################################
+VSR_PROFILE=auto
+
+#####################################################################################
+#
+# VSR_DEVICE: auto, cuda, cuda:1 (second NVIDIA/AMD GPU), xpu, mps or cpu
+#
+#####################################################################################
+VSR_DEVICE=auto
+
+#####################################################################################
+#
+# VSR_ATTENTION: auto (flex where Triton works, otherwise sparse), flex or sparse.
+#   flex    PyTorch flex attention compiled with Triton (NVIDIA/AMD/Intel GPUs), fastest
+#   sparse  the same attention as block-gathered SDPA, no compiler needed (Mac, CPU)
+#
+#####################################################################################
+VSR_ATTENTION=auto
+
+#####################################################################################
+#
+# VSR_VAE_STRIPS: auto = 1 where the GPU has room for it, otherwise 2 (minimum: 4). The KVAE
+# decodes each tile in this many vertical strips, cross-faded over 64 px; more strips = less
+# memory and a little more time, with the same output.
+#
+#####################################################################################
+VSR_VAE_STRIPS=auto
+
+#####################################################################################
+#
+# VSR_TILE_BATCH: tiles per transformer pass. 1 uses the least memory.
+#
+#####################################################################################
+VSR_TILE_BATCH=1
+
+#####################################################################################
+#
+# VSR_OUTPUT_DIR: where results are saved. Empty = the outputs folder of this app.
+#
+#####################################################################################
+VSR_OUTPUT_DIR=

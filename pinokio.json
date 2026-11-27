@@ -1,0 +1,5 @@
+{
+  "title": "Kandinsky VideoSR 6.0 Studio",
+  "description": "Video upscaler (×2 / ×2.25 / ×4) by KandinskyLab that runs on your own PC instead of a 96 GB cloud GPU: memory profiles for GPUs with 24 GB, 12 GB or 8 GB of VRAM, Apple Silicon and CPU-only, with batch mode and audio kept. https://huggingface.co/kandinskylab/Kandinsky-6.0-VSR-2.0-distilled2steps-Diffusers",
+  "icon": "icon.png"
+}

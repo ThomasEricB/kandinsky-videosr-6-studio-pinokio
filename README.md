@@ -1,0 +1,204 @@
+<p align="center"><img src="icon.png" width="160" alt="Kandinsky VideoSR 6.0 Studio"></p>
+
+# Kandinsky VideoSR 6.0 Studio
+
+**A video upscaler (×2 / ×2.25 / ×4) that runs on your own PC instead of a 96 GB cloud GPU:
+memory profiles for GPUs with 24 GB, 12 GB or 8 GB of VRAM, Apple Silicon and CPU-only.**
+
+A 1-click [Pinokio](https://pinokio.co) launcher for
+[Kandinsky 6.0 Video Super-Resolution](https://huggingface.co/kandinskylab/Kandinsky-6.0-VSR-2.0-distilled2steps-Diffusers)
+by KandinskyLab: a 2-step distilled diffusion model that upscales short clips (up to 15 s,
+resampled to 24 fps) and keeps their audio.
+
+It serves the official [demo Space](https://huggingface.co/spaces/kandinskylab/Kandinsky-6.0-VSR-Demo)
+UI and adds:
+
+- **Memory profiles.** The Space needs a 96 GB ZeroGPU slot and peaks at 51 GB. Here a
+  768×512 → 1536×1024 clip peaks at 19 GB in `full`, 10 GB in `low` and 6 GB in `minimum`,
+  with the same output.
+- **Apple Silicon, CPU and GPUs without Triton.** The model's NABLA sparse attention normally
+  needs `torch.compile` with Triton. Where that isn't available, an exact re-implementation
+  on plain PyTorch attention takes over (see *How it works*).
+- **Saved results.** Every upscale is written to `outputs/`.
+- **Batch mode** in the web UI, for whole folders or many files.
+
+## Requirements
+
+| | |
+|---|---|
+| Disk | ~16.6 GB model (in Pinokio's shared Hugging Face cache) + ~5 GB Python environment |
+| System RAM | 32 GB recommended. `low` and `minimum` keep the 13.6 GB of weights in RAM, and the result is assembled in RAM too (a 15 s ×4 clip is ~19 GB; spilled to disk when RAM is short) |
+| NVIDIA | RTX 20 series and newer get CUDA 13 (driver ≥ 580) or CUDA 12.8 (driver ≥ 570). Older cards get CUDA 12.6 but are untested |
+| AMD | Linux with ROCm. Windows falls back to CPU |
+| Apple | Apple Silicon with 32 GB+ unified memory. Intel Macs are not supported |
+| Intel | Arc and Core Ultra GPUs (XPU) |
+| CPU only | Works, but takes hours per clip |
+
+The installer picks the right PyTorch build for your GPU and driver by itself
+(`server/install_torch.py`). On Windows it also installs `triton-windows`, so NVIDIA GPUs
+get the fast attention path there too.
+
+**Measured** on an RTX 5090, 5 s clip (121 frames) at 768×512. The KVAE decoder splits each
+tile into vertical strips when the GPU is short of room for it (about 12% slower, same output),
+so the same profile needs less memory on a smaller card:
+
+| Profile | ×2 (→ 1536×1024) | Peak VRAM, one strip | Peak VRAM, split |
+|---|---|---|---|
+| `full` | 1 min 45 s (×4: 4 min 49 s) | 23.9 GB | 19.1 GB (2 strips) |
+| `low` | 1 min 57 s | 14.2 GB | 9.6 GB (2 strips) |
+| `minimum` | 3 min 40 s | – | 6.0 GB (4 strips) |
+
+The first run after each start adds about a minute for compiling the attention kernels.
+Time grows with the output area: ×4 has 25 tiles where ×2 has 9.
+
+**Tested so far:** Linux + RTX 5090 (driver 620, CUDA 13.0) with every GPU profile, and the
+Triton-free attention path on CUDA. Windows, macOS, AMD and Intel follow the same code paths
+but haven't been run yet. Reports are welcome.
+
+## How to use
+
+1. In Pinokio, choose **Download from URL** and paste
+   `https://github.com/ThomasEricB/kandinsky-videosr-6-studio-pinokio`.
+   Then click **Install**, then **Start**. The web UI opens once the models have loaded.
+2. Drop a video, pick ×2, ×2.25 or ×4, and press **Upscale**. Clips longer than 15 s are
+   cut to the first 15 s. The **Advanced settings** set the seed, the tile overlap and an
+   optional downscale of the result to HD, Full HD or 2K.
+3. Results are saved in `outputs/` (menu: **Open outputs**).
+
+### Batch mode
+
+The **Batch** tab upscales many videos in one go. Add folders or files with the buttons
+(native file dialogs), or type paths one per line. Results are named
+`<name>_x<scale>_s<seed>.mp4` and go to `outputs/batch/` unless you choose another folder.
+Existing results are skipped unless **Overwrite** is on, so an interrupted batch can be
+restarted. **Stop** ends the batch after the current video.
+
+### Memory profiles
+
+`auto` (the default) picks the fastest profile that fits the free GPU memory at startup.
+To choose one yourself, use **Start with memory profile** in the menu, or set `VSR_PROFILE`.
+
+| Profile | For | What it does |
+|---|---|---|
+| `full` | 24 GB+ | Every model on the GPU |
+| `low` | 12 GB+ | One model on the GPU at a time, the others wait in system RAM |
+| `minimum` | 8 GB+ | Weights streamed from system RAM layer by layer, KVAE decoded in 4 strips |
+| `cpu` | no GPU | Everything on the CPU |
+
+On Apple Silicon, memory is shared, so `low` and `minimum` would save nothing; they run as `full`.
+
+### All settings (Configure tab / `ENVIRONMENT`)
+
+| Variable | Values | Default |
+|---|---|---|
+| `VSR_PROFILE` | `auto` `full` `low` `minimum` `cpu` | `auto` |
+| `VSR_DEVICE` | `auto` `cuda` `cuda:1` `xpu` `mps` `cpu` | `auto` |
+| `VSR_ATTENTION` | `auto` `flex` `sparse` | `auto` (`flex` where Triton works) |
+| `VSR_VAE_STRIPS` | `auto` or 1–8 | `auto` (1 if the GPU has room, else 2; 4 in `minimum`) |
+| `VSR_TILE_BATCH` | tiles per transformer pass | `1` |
+| `VSR_OUTPUT_DIR` | a folder | `outputs/` |
+
+The **System** tab in the web UI shows which device, profile and attention are in use.
+
+## API
+
+The app is a Gradio server. When it's running, Pinokio shows its URL (normally
+`http://127.0.0.1:7860`). There are two endpoints:
+
+| Endpoint | Inputs | Returns |
+|---|---|---|
+| `/upscale` | `video`, `scale` (`"2"`, `"2.25"` or `"4"`), `seed`, `overlap` (0–0.5), `target` (`"none"`, `"hd"`, `"fullhd"`, `"2k"`) | `[video, stats_html, [bicubic_frame, sr_frame]]` |
+| `/batch` | `files` (uploads, list), `paths` (folders/files on the app's machine, one per line), `scale`, `seed`, `overlap`, `target`, `output_folder` (`""` = default), `overwrite`, `subfolders` | `[log_markdown, gallery]` |
+
+Every `/upscale` call is also saved to `outputs/`. Calls are queued and run one at a time.
+
+### Python
+
+```python
+# pip install gradio_client
+from gradio_client import Client, handle_file
+
+client = Client("http://127.0.0.1:7860")
+video, stats, (bicubic, sr) = client.predict(
+    handle_file("clip.mp4"), "2", 42, 0.2, "none", api_name="/upscale"
+)
+print(video)  # local path of the downloaded mp4
+
+# folders and/or files on the machine running the app, one per line
+log, gallery = client.predict([], "/path/to/clips\n/path/to/one.mp4", "2", 42, 0.2, "none",
+                              "", False, False, api_name="/batch")
+print(log)
+```
+
+### JavaScript
+
+```javascript
+// npm install @gradio/client
+import { Client, handle_file } from "@gradio/client";
+
+const client = await Client.connect("http://127.0.0.1:7860");
+const clip = await (await fetch("https://example.com/clip.mp4")).blob();
+const result = await client.predict("/upscale", [handle_file(clip), "2", 42, 0.2, "none"]);
+const [video, stats] = result.data;
+console.log(video.url);
+```
+
+### curl
+
+```bash
+URL=http://127.0.0.1:7860
+# 1. upload the video
+FILE=$(curl -s -F "files=@clip.mp4" $URL/gradio_api/upload | python -c 'import json,sys; print(json.load(sys.stdin)[0])')
+# 2. start the job
+ID=$(curl -s -X POST $URL/gradio_api/call/upscale -H 'Content-Type: application/json' \
+  -d "{\"data\": [{\"path\": \"$FILE\", \"meta\": {\"_type\": \"gradio.FileData\"}}, \"2\", 42, 0.2, \"none\"]}" \
+  | python -c 'import json,sys; print(json.load(sys.stdin)["event_id"])')
+# 3. wait for the result (server-sent events). data[0].url is the upscaled mp4
+curl -sN $URL/gradio_api/call/upscale/$ID
+```
+
+## Troubleshooting
+
+- **"Ran out of GPU memory"**: start with the next lower profile (the message says which).
+  Other GPU apps running at the same time count against the free memory `auto` sees at startup.
+- **"Flex attention did not compile"** at startup: Triton can't build kernels on this machine,
+  so the slower Triton-free attention is used. On Windows, reinstall (it installs `triton-windows`).
+- **Very slow on a GPU**: check the System tab. `Attention: block-sparse SDPA` is the
+  Triton-free path, which is roughly 40× slower on an NVIDIA GPU than compiled flex attention.
+- **Logs**: `logs/api/start.js/latest` (Pinokio's terminal shows the same).
+- **Free the disk space of the model**: after **Reset**, run `hf cache delete` in Pinokio's
+  terminal and select `kandinskylab/Kandinsky-6.0-VSR-2.0-distilled2steps-Diffusers`.
+  Reset alone keeps it, since other apps can share the cache.
+
+## How it works
+
+`install.js` clones the official Space into `app/`, creates a Python 3.12 venv, installs the
+PyTorch build that `server/install_torch.py` chooses, then diffusers and KandinskyLab's public
+[kandinsky-6-sr](https://github.com/kandinskylab/kandinsky-video-sr) package, then downloads
+the weights. `start.js` runs `server/serve.py`, which serves the Space's UI with the ZeroGPU
+parts replaced, plus the Batch and System tabs. No file of the Space is modified, so **Update**
+can simply `git pull` it.
+
+The Space runs a private package on a 96 GB GPU. `server/loader.py` runs the same model
+through diffusers' Kandinsky 6 SR components with its own tile loop instead:
+
+- The clip is encoded once, then each output tile goes through the latent upscaler,
+  2 denoising steps and the KVAE decoder. Tiles are blended into a canvas in system RAM
+  (on disk if RAM is short), so VRAM does not grow with the output size.
+- The KVAE decodes 4 frames at a time instead of 16 (16 needs over 25 GB for one tile, and
+  the output is the same). Where memory is short it also decodes in vertical strips, cross-faded like
+  the official package does.
+- `server/sparse_attention.py` computes NABLA attention without flex attention: each query
+  block attends to the concatenation of its selected key blocks through plain
+  `scaled_dot_product_attention`. It matches compiled flex attention to a cosine similarity
+  of 0.99997, and runs on Apple Silicon, the CPU and any GPU.
+
+## Credits and licenses
+
+- Model, pipeline and demo: [KandinskyLab](https://kandinskylab.ai/),
+  [kandinsky-video-sr](https://github.com/kandinskylab/kandinsky-video-sr).
+  MIT.
+- Diffusers integration: Hugging Face [diffusers](https://github.com/huggingface/diffusers), Apache-2.0.
+- Icon: KandinskyLab's Kandinsky Super Resolution 2.0 logo (from the model repo), rearranged
+  with VIDEO on a film strip.
+- This launcher: MIT, see [LICENSE](LICENSE).

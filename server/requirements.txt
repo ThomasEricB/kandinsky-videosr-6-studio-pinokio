@@ -1,0 +1,14 @@
+# Kandinsky VideoSR 6.0 Studio. torch/torchvision come from install_torch.py first.
+#
+# The public kandinsky-6-sr package (video reading, fps resampling, padding, audio muxing).
+# The Space installs a private build of it at startup; this is the same code, published.
+kandinsky-6-sr @ git+https://github.com/kandinskylab/kandinsky-video-sr@2c9f25d32c78ce90795fb6fc59e4aaa6e6d41f09
+# The model itself runs through the Diffusers port (Kandinsky6SRPipeline, added in 0.42).
+diffusers==0.43.0
+transformers>=4.41.2
+accelerate>=0.31.0
+# The Space's UI (its README pins sdk_version 6.27.0).
+gradio==6.27.0
+# Native file dialogs for the Batch tab (see dialog.py)
+jeepney; sys_platform == "linux"
+pywin32; sys_platform == "win32"
