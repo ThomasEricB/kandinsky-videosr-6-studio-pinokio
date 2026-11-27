@@ -640,6 +640,7 @@ class VideoSR:
         # 1. Encode the whole clip once, then upscale each latent tile with the x2 / x4 upscaler.
         if progress:
             progress("encode", 0, tiles)
+        log("  encoding the clip…")
         with self.residency.use(self.vae), torch.no_grad():
             latents = self._encode(video)
         upscaler = self.bank._models[self.bank.config.scales.index(scale)]
@@ -714,6 +715,7 @@ def save_clip(frames: torch.Tensor, path: Path, fps: int, source: Path | None) -
     from kandinsky_sr.core.algo.mux import mux_video_audio
 
     path.parent.mkdir(parents=True, exist_ok=True)
+    log(f"  writing the mp4 ({frames.shape[3]}×{frames.shape[2]}, {frames.shape[1]} frames)…")
     try:
         return mux_video_audio(frames, None, path, fps=fps, source_video=source)
     except Exception as error:  # noqa: BLE001 - a source whose audio can't be read still gets its video

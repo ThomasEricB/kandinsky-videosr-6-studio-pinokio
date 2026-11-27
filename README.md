@@ -49,6 +49,12 @@ so the same profile needs less memory on a smaller card:
 | `minimum` | 3 min 40 s | – | 6.0 GB (4 strips) |
 
 The first run after each start adds about a minute for compiling the attention kernels.
+
+**Longer clips need more memory.** The model works on the whole clip at once (up to 15 s),
+and its latent upscaler and transformer grow with the clip length. A 15 s clip peaked at
+26.5 GB in `full`, 17.9 GB in `low` and 14 GB in `minimum`, and took about 2.5–3× as long
+as a 5 s clip. The `auto` profile is chosen for 5 s clips, so on a smaller GPU long clips may
+need the next lower profile, or a cut into shorter pieces.
 Time grows with the output area: ×4 has 25 tiles where ×2 has 9.
 
 **Tested so far:** Linux + RTX 5090 (driver 620, CUDA 13.0) with every GPU profile, and the
@@ -174,7 +180,8 @@ curl -sN $URL/gradio_api/call/upscale/$ID
 
 ## Troubleshooting
 
-- **"Ran out of GPU memory"**: start with the next lower profile (the message says which).
+- **"Ran out of GPU memory"**: start with the next lower profile (the message says which),
+  or cut long clips into pieces: memory grows with the clip length (see *Measured* above).
   Other GPU apps running at the same time count against the free memory `auto` sees at startup.
 - **"Flex attention did not compile"** at startup: Triton can't build kernels on this machine,
   so the slower Triton-free attention is used. On Windows, reinstall (it installs `triton-windows`).
@@ -191,7 +198,9 @@ curl -sN $URL/gradio_api/call/upscale/$ID
 PyTorch build that `server/install_torch.py` chooses, then diffusers and KandinskyLab's public
 [kandinsky-6-sr](https://github.com/kandinskylab/kandinsky-video-sr) package, then downloads
 the weights. `start.js` runs `server/serve.py`, which serves the Space's UI with the ZeroGPU
-parts replaced, plus the Batch and System tabs. No file of the Space is modified, so **Update**
+parts replaced, plus the Batch and System tabs. What only makes sense on the hosted Space is
+switched off or reworded: its 90 s stack-dump watchdog for stuck ZeroGPU workers, its queue
+limit, and its ZeroGPU timings and 5 s wording (this app takes clips of up to 15 s). No file of the Space is modified, so **Update**
 can simply `git pull` it.
 
 The Space runs a private package on a 96 GB GPU. `server/loader.py` runs the same model

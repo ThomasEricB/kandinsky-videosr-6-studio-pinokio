@@ -194,6 +194,55 @@ def wire_random_seed(blocks: gr.Blocks, randomize: gr.Checkbox, seed: gr.Number)
     return False
 
 
+# --------------------------------------------------------------------------- Space-only behaviour
+
+
+LOCAL_SPEED_HTML = """
+<p style="font-size:13px;margin:4px 2px 0">Measured on an RTX 5090 for a 5 s (121-frame) 768×512 clip,
+<code>full</code> profile: ×2 (1536×1024, 9 tiles) about 1 min 45 s, ×4 (3072×2048, 25 tiles) about
+4 min 50 s. Time grows with the number of tiles and frames, so a 15 s clip takes about three times
+as long. <code>low</code> is about 10% slower and <code>minimum</code> about twice as slow; Apple
+Silicon and the CPU are much slower. The first run after each start also compiles the attention
+kernels (about a minute). The <b>System</b> tab shows which profile is in use, and the terminal
+shows each tile as it finishes.</p>"""
+
+
+def adapt_space_ui(ui) -> None:
+    """Replace what only makes sense on the hosted Space, before its UI is built.
+
+    - The Space dumps every thread's stack after 90 s to diagnose stuck ZeroGPU workers. Here a
+      normal x2 run takes longer than that, and the dump would look like a crash.
+    - Its texts give ZeroGPU timings and a 5 s limit; this app processes up to 15 s.
+    - Its loguru messages ("entering GPU dispatcher") describe the ZeroGPU dispatch.
+    """
+    from loguru import logger
+
+    ui.faulthandler = types.SimpleNamespace(dump_traceback_later=lambda *args, **kwargs: None,
+                                            cancel_dump_traceback_later=lambda: None)
+    logger.disable("sr_demo")
+    space_stats_html, space_how_it_works = ui.stats_html, ui.how_it_works_html
+    ui.stats_html = lambda result: space_stats_html(result).replace(
+        "(the model's 5 s budget)", "(the model's 15 s limit)")
+    ui.how_it_works_html = lambda assets_url: space_how_it_works(assets_url).replace(
+        "only the first 121 frames (5 s) are processed",
+        "only the first 361 frames (15 s) are processed, the most the model's temporal positions cover")
+    ui.speed_html = lambda: LOCAL_SPEED_HTML
+    space_header = ui.header_html
+    ui.header_html = lambda *args, **kwargs: space_header(*args, **kwargs).replace(
+        "for 5-second clips", "for clips of up to 15 seconds")
+
+
+def adapt_space_labels(blocks: gr.Blocks) -> None:
+    """Local wording for the Space's video and scale fields."""
+    for block in blocks.blocks.values():
+        label = getattr(block, "label", None) or ""
+        if isinstance(block, gr.Video) and label.startswith("Low-resolution video"):
+            block.label = "Low-resolution video (up to 15 s; resampled to 24 fps)"
+        elif isinstance(block, gr.Radio) and label == "Upscale factor":
+            block.info = ("×2 ≈ 2 min, ×4 ≈ 5 min for a 5 s 768×512 clip on an RTX 5090; "
+                          "see Speed below")
+
+
 def make_upscale(sr: loader.VideoSR, settings: loader.Settings):
     """The function the Space's "Upscale" button calls, in place of its ZeroGPU worker."""
     from sr_demo.engine import SRResult
@@ -201,6 +250,7 @@ def make_upscale(sr: loader.VideoSR, settings: loader.Settings):
     def upscale_local(video, scale, seed, overlap, target, progress: gr.Progress = gr.Progress()) -> SRResult:  # noqa: B008
         if not video:
             raise gr.Error("Upload a video first.", print_exception=False)
+        progress(0, desc="Reading the clip")  # replaces the Space's "Starting GPU worker (ZeroGPU…)"
         scale = float(scale)
         seed = int(seed or 0)
 
@@ -533,11 +583,13 @@ def main() -> None:
 
     ui.upscale_on_gpu = make_upscale(sr, settings)
     space_settings = DemoSettings(device=str(sr.device))
+    adapt_space_ui(ui)
     found: list = []
     with random_seed_in_space_ui(found):
         upscale = ui.build_demo(EngineState(), space_settings)
     if not (found and wire_random_seed(upscale, *found[0])):
         loader.log("⚠ The Space's UI changed: the Random seed option is not available on the Upscale tab")
+    adapt_space_labels(upscale)
     log_failures(upscale)
     with gr.Blocks(title="Kandinsky VideoSR 6.0 Studio", fill_width=True, delete_cache=(3600, 3600)) as root:
         with gr.Tabs():
