@@ -93,6 +93,7 @@ class Settings:
     dtype: str = field(default_factory=lambda: _env("VSR_DTYPE", "bf16").lower())
     tile_batch: str = field(default_factory=lambda: _env("VSR_TILE_BATCH", "1"))
     vae_strips: str = field(default_factory=lambda: _env("VSR_VAE_STRIPS", "auto").lower())
+    window: str = field(default_factory=lambda: _env("VSR_WINDOW_SECONDS", "auto").lower())
     output_dir: Path = field(
         default_factory=lambda: Path(_env("VSR_OUTPUT_DIR", str(LAUNCHER_DIR / "outputs"))).expanduser().resolve()
     )
@@ -262,6 +263,17 @@ class LoadReport:
     vae_strips: int
     load_seconds: float
     notes: list[str]
+    free_gb: float | None = None  # free device memory before the models were loaded
+    window_setting: str = "auto"
+
+    def window_text(self) -> str:
+        if self.window_setting not in ("", "auto"):
+            return f"windows of {self.window_setting} s (VSR_WINDOW_SECONDS)"
+        frames = auto_window_frames(361, self)
+        if frames >= 361:
+            return "a whole 15 s clip fits in one pass"
+        return (f"upscaled in overlapping windows of up to {frames} frames ({frames / 24:.1f} s) "
+                "to fit this GPU's memory")
 
     def lines(self) -> list[str]:
         attention = {
@@ -273,6 +285,7 @@ class LoadReport:
             f"Profile: {self.profile} ({PROFILE_TEXT[self.profile]}), weights {str(self.dtype).removeprefix('torch.')}",
             f"Attention: {attention}; tiles per pass: {self.tile_batch}"
             f"{f', KVAE decoded in {self.vae_strips} strips' if self.vae_strips > 1 else ''}",
+            f"Long clips: {self.window_text()}",
             f"Models loaded in {self.load_seconds:.1f} s",
         ] + self.notes
 
@@ -354,6 +367,7 @@ def load(settings: Settings | None = None):
         profile = "full"
     dtype = pick_dtype(settings.dtype)
     device_label = describe_device(device)
+    memory = memory_info(device)
 
     attention = settings.attention
     if attention == "auto":
@@ -413,7 +427,8 @@ def load(settings: Settings | None = None):
     _empty_cache(device)
     tile_batch = max(1, int(settings.tile_batch)) if settings.tile_batch.isdigit() else 1
     report = LoadReport(device=device, device_label=device_label, profile=profile, attention=attention,
-                        dtype=dtype, tile_batch=tile_batch, vae_strips=vae_strips, load_seconds=time.perf_counter() - started, notes=notes)
+                        dtype=dtype, tile_batch=tile_batch, vae_strips=vae_strips, load_seconds=time.perf_counter() - started, notes=notes,
+                        free_gb=memory[0] if memory else None, window_setting=settings.window)
     for line in report.lines():
         print(line, flush=True)
     return VideoSR(pipe, report, residency), report
@@ -537,6 +552,76 @@ def _oom_message(report: LoadReport) -> str:
     return f"Ran out of {report.device.type.upper()} memory in the '{report.profile}' profile.{hint}"
 
 
+# --------------------------------------------------------------------------- time windows
+#
+# The latent upscaler and the transformer work on a tile's whole clip at once, so their memory
+# grows with its length: a 15 s clip needs 9-15 GB more than a 5 s one. Clips too long for the
+# GPU are therefore upscaled in overlapping windows of frames, each one a short clip of its own,
+# and crossfaded where they overlap. Every window takes its slice of the same noise the whole
+# clip would get, so overlapping windows start from the same noise and agree with each other.
+
+# Peak memory PyTorch reserved for one tile of a 121- and a 361-frame clip on an RTX 5090, by
+# (profile, KVAE strips), in GiB. In between it is interpolated, below 121 extrapolated.
+WINDOW_PEAK_GB = {
+    ("full", 1): (23.9, 27.5), ("full", 2): (19.1, 26.5),
+    ("low", 1): (14.2, 18.0), ("low", 2): (9.6, 17.9),
+    ("minimum", 4): (6.0, 14.8),
+}
+WINDOW_MARGIN_GB = 0.7
+MIN_WINDOW_FRAMES = 41  # 1.7 s; the model was trained on 121-frame (5 s) clips
+WINDOW_OVERLAP_FRAMES = 24  # crossfaded; window starts stay on the 8-frame grid
+
+
+def align_frames(frames: int) -> int:
+    """Round down to the 1 + 8k frame counts the model takes."""
+    return 1 + 8 * max(0, (int(frames) - 1) // 8)
+
+
+def window_starts(frames: int, window: int) -> list[int]:
+    """First frame of each window: steps of a multiple of 8, the last window ending at the clip's end."""
+    if window >= frames:
+        return [0]
+    stride = max(8, 8 * ((window - 1 - WINDOW_OVERLAP_FRAMES) // 8))
+    starts = list(range(0, frames - window, stride))
+    return starts + [frames - window]
+
+
+def auto_window_frames(frames: int, report: LoadReport) -> int:
+    """The longest window that should fit in the GPU memory that was free at startup."""
+    if report.device.type == "cpu" or report.free_gb is None:
+        return frames
+    profile = report.profile
+    keys = sorted(k for k in WINDOW_PEAK_GB if k[0] == profile)
+    if not keys:
+        return frames
+    key = (profile, report.vae_strips) if (profile, report.vae_strips) in WINDOW_PEAK_GB else keys[-1]
+    p121, p361 = WINDOW_PEAK_GB[key]
+    per_frame = (p361 - p121) / 240
+    budget = report.free_gb - WINDOW_MARGIN_GB
+    fits = 121 + (budget - p121) / per_frame
+    return max(MIN_WINDOW_FRAMES, min(frames, align_frames(fits)))
+
+
+def window_frames_for(frames: int, report: LoadReport) -> int:
+    setting = report.window_setting
+    if setting in ("", "auto"):
+        return auto_window_frames(frames, report)
+    try:
+        seconds = float(setting)
+    except ValueError:
+        return auto_window_frames(frames, report)
+    if seconds <= 0:
+        return frames  # 0 = always the whole clip
+    return max(MIN_WINDOW_FRAMES, min(frames, align_frames(seconds * 24 + 1)))
+
+
+def smaller_window(window: int) -> int | None:
+    """The next window to try after running out of memory, or None at the minimum."""
+    if window <= MIN_WINDOW_FRAMES:
+        return None
+    return max(MIN_WINDOW_FRAMES, align_frames(window * 2 // 3))
+
+
 ProgressHook = Callable[[str, int, int], None]  # (phase, done, total)
 
 
@@ -602,17 +687,26 @@ class VideoSR:
 
         if resolution_scale not in (2, 2.25, 4):
             raise ValueError(f"resolution_scale must be 2, 2.25 or 4, not {resolution_scale}")
+        window = window_frames_for(video.shape[0], self.report)
         try:
-            return self._upscale(video, float(resolution_scale), seed, overlap, progress, source_padding, tqdm)
-        except Exception as error:
-            if _is_oom(error):
+            while True:
+                try:
+                    return self._upscale(video, float(resolution_scale), seed, overlap, progress, source_padding,
+                                         tqdm, window)
+                except Exception as error:
+                    if not _is_oom(error):
+                        raise
+                # Outside the except block: the traceback, and the GPU tensors its frames hold, is gone.
                 _empty_cache(self.device)
-                raise OutOfMemory(_oom_message(self.report)) from error
-            raise
+                retry = smaller_window(min(window, video.shape[0]))
+                if retry is None:
+                    raise OutOfMemory(_oom_message(self.report))
+                log(f"  ran out of GPU memory; retrying in windows of {retry} frames ({retry / 24:.1f} s)")
+                window = retry
         finally:
             _empty_cache(self.device)
 
-    def _upscale(self, video, resolution_scale, seed, overlap, progress, source_padding, tqdm):
+    def _upscale(self, video, resolution_scale, seed, overlap, progress, source_padding, tqdm, window):
         frames, _, height, width = video.shape
         plan = self.plan(height, width, resolution_scale, overlap)
         if plan.pre_upscale != 1.0:
@@ -631,16 +725,54 @@ class VideoSR:
         plan = self.plan(padded_h, padded_w, resolution_scale, overlap)
         scale = plan.tiling_scale
         base_h, base_w = plan.base_hw
+        tiles = len(plan.grid)
+        window = min(window, frames)
+        starts = window_starts(frames, window)
+        log(f"  {width}x{height} -> {width * scale}x{height * scale}, {frames} frames, "
+            f"{tiles} tile{'s' if tiles != 1 else ''} of {base_w}x{base_h}"
+            + (f", in {len(starts)} windows of {window} frames ({window / 24:.1f} s)" if len(starts) > 1 else ""))
+
+        out_h, out_w = height * scale, width * scale
+        result = torch.empty((3, frames, out_h, out_w), dtype=torch.uint8) if len(starts) > 1 else None
+        # Each tile's noise for the whole clip, drawn in tile order the first time it is needed;
+        # every window takes its latent frames from it.
+        generator = torch.Generator("cpu").manual_seed(int(seed))  # same noise on every device
+        clip_noise: list[torch.Tensor] = []
+        latent_frames = (frames - 1) // 4 + 1
+        total = tiles * len(starts)
+        bar = tqdm(total=total, unit="tile", desc="  tiles", file=sys.stdout, dynamic_ncols=True, mininterval=1)
+        try:
+            previous_end = 0
+            for number, start in enumerate(starts):
+                if len(starts) > 1:
+                    bar_log(bar, f"  window {number + 1}/{len(starts)}: frames {start + 1}-{start + window}")
+                part = self._upscale_window(
+                    video[start:start + window], plan, scale, generator, clip_noise, latent_frames, start // 4,
+                    bar, progress, number * tiles, total)
+                part = part[:, :, :out_h, :out_w]
+                if result is None:
+                    return part
+                blend_window(result, part, start, previous_end)
+                previous_end = start + window
+                del part
+            return result
+        finally:
+            bar.close()
+
+    def _upscale_window(self, video, plan, scale, generator, clip_noise, latent_frames, latent_start,
+                        bar, progress, done_before, total):
+        """Super-resolve one window of frames. Returns (3, T, H', W') uint8 of the padded size."""
+        frames = video.shape[0]
+        padded_h, padded_w = video.shape[-2:]
+        base_h, base_w = plan.base_hw
         tile_h, tile_w = plan.tile_hw
         snap = self.snap
         tiles = len(plan.grid)
-        log(f"  {width}x{height} -> {width * scale}x{height * scale}, {frames} frames, "
-            f"{tiles} tile{'s' if tiles != 1 else ''} of {base_w}x{base_h}")
 
-        # 1. Encode the whole clip once, then upscale each latent tile with the x2 / x4 upscaler.
+        # 1. Encode the window once, then upscale each latent tile with the x2 / x4 upscaler.
         if progress:
-            progress("encode", 0, tiles)
-        log("  encoding the clip…")
+            progress("encode", done_before, total)
+        bar_log(bar, "  encoding the clip…")
         with self.residency.use(self.vae), torch.no_grad():
             latents = self._encode(video)
         upscaler = self.bank._models[self.bank.config.scales.index(scale)]
@@ -653,15 +785,20 @@ class VideoSR:
 
         # 2. Denoise each tile in two steps, decode it and blend it into the canvas.
         canvas = Canvas(frames, padded_h * scale, padded_w * scale, (base_h, base_w))
-        generator = torch.Generator("cpu").manual_seed(int(seed))  # same noise on every device
         noise_scale = 0.7  # the LQ-latent degradation the model was trained on (sr_params.lq_noise_scale)
         batch = self.report.tile_batch
-        bar = tqdm(total=tiles, unit="tile", desc="  tiles", file=sys.stdout, dynamic_ncols=True, mininterval=1)
         try:
             for start in range(0, tiles, batch):
                 indices = list(range(start, min(start + batch, tiles)))
                 lq = torch.cat([lq_tiles[i] for i in indices]).permute(0, 2, 3, 4, 1)  # (B, t, h, w, C)
-                noise = torch.randn(lq.shape, generator=generator, dtype=torch.float32).to(self.device, self.dtype)
+                if len(clip_noise) < indices[-1] + 1:
+                    # One draw for this batch over the whole clip: with a single window this is
+                    # exactly the noise of an unwindowed run.
+                    full = torch.randn((len(indices), latent_frames, *lq.shape[2:]), generator=generator,
+                                       dtype=torch.float32)
+                    clip_noise.extend(full.unbind(0))
+                noise = torch.stack([clip_noise[i][latent_start:latent_start + lq.shape[1]] for i in indices])
+                noise = noise.to(self.device, self.dtype)
                 tile_latents = math.sqrt(1 - noise_scale**2) * lq + noise_scale * noise
                 self.scheduler.set_timesteps(NUM_STEPS, device=self.device)
                 with self.residency.use(self.transformer), torch.no_grad():
@@ -680,12 +817,29 @@ class VideoSR:
                 del decoded, tile_latents, noise, lq
                 bar.update(len(indices))
                 if progress:
-                    progress("tiles", indices[-1] + 1, tiles)
-            result = canvas.finish(height * scale, width * scale)
+                    progress("tiles", done_before + indices[-1] + 1, total)
+            return canvas.finish(padded_h * scale, padded_w * scale)
         finally:
-            bar.close()
             canvas.close()
-        return result
+
+
+def bar_log(bar, message: str) -> None:
+    """log() while a tqdm bar is on screen: printed above the bar instead of through it."""
+    bar.write(_ERROR_LABEL.sub(r"\1 -", message), file=sys.stdout)
+    sys.stdout.flush()
+
+
+def blend_window(result: torch.Tensor, part: torch.Tensor, start: int, previous_end: int) -> None:
+    """Write a window into the result, crossfading the frames it shares with the previous one."""
+    overlap = max(0, previous_end - start)
+    for first in range(0, overlap, 16):  # frame chunks keep the float temporaries small
+        last = min(first + 16, overlap)
+        weight = torch.arange(first + 1, last + 1, dtype=torch.float32) / (overlap + 1)
+        weight = weight.view(1, -1, 1, 1)
+        old = result[:, start + first:start + last].float()
+        new = part[:, first:last].float()
+        result[:, start + first:start + last] = (old * (1 - weight) + new * weight).round_().to(torch.uint8)
+    result[:, start + overlap:start + part.shape[1]] = part[:, overlap:]
 
 
 # --------------------------------------------------------------------------- files

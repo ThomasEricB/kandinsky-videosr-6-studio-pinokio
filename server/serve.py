@@ -201,7 +201,8 @@ LOCAL_SPEED_HTML = """
 <p style="font-size:13px;margin:4px 2px 0">Measured on an RTX 5090 for a 5 s (121-frame) 768×512 clip,
 <code>full</code> profile: ×2 (1536×1024, 9 tiles) about 1 min 45 s, ×4 (3072×2048, 25 tiles) about
 4 min 50 s. Time grows with the number of tiles and frames, so a 15 s clip takes about three times
-as long. <code>low</code> is about 10% slower and <code>minimum</code> about twice as slow; Apple
+as long. On GPUs without room for a whole long clip it is upscaled in overlapping time windows,
+which adds about a third. <code>low</code> is about 10% slower and <code>minimum</code> about twice as slow; Apple
 Silicon and the CPU are much slower. The first run after each start also compiles the attention
 kernels (about a minute). The <b>System</b> tab shows which profile is in use, and the terminal
 shows each tile as it finishes.</p>"""

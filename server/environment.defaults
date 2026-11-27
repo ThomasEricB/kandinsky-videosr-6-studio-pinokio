@@ -38,6 +38,19 @@ VSR_VAE_STRIPS=auto
 
 #####################################################################################
 #
+# VSR_WINDOW_SECONDS: how long clips are split over time.
+#   auto  the whole clip in one pass when the GPU has room for it, otherwise overlapping
+#         windows as long as fit (a 15 s clip needs 9-15 GB more than a 5 s one); the
+#         windows are crossfaded and start from the same noise, so the joins don't show
+#   5     windows of about 5 s (any number of seconds, at least 1.7)
+#   0     always the whole clip in one pass
+# If a window still runs out of memory, it is retried with shorter ones.
+#
+#####################################################################################
+VSR_WINDOW_SECONDS=auto
+
+#####################################################################################
+#
 # VSR_TILE_BATCH: tiles per transformer pass. 1 uses the least memory.
 #
 #####################################################################################
