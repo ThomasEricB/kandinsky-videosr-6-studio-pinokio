@@ -63,6 +63,10 @@ but haven't been run yet. Reports are welcome.
 2. Drop a video, pick ×2, ×2.25 or ×4, and press **Upscale**. Clips longer than 15 s are
    cut to the first 15 s. The **Advanced settings** set the seed, the tile overlap and an
    optional downscale of the result to HD, Full HD or 2K.
+
+   Every run uses a new random seed, shown in the **Seed** field afterwards and in the file
+   name. To repeat a result, untick **Random seed**: the field keeps the last run's seed,
+   which reproduces that result exactly, or type any other seed.
 3. Results are saved in `outputs/` (menu: **Open outputs**).
 
 ### Batch mode
@@ -70,8 +74,10 @@ but haven't been run yet. Reports are welcome.
 The **Batch** tab upscales many videos in one go. Add folders or files with the buttons
 (native file dialogs), or type paths one per line. Results are named
 `<name>_x<scale>_s<seed>.mp4` and go to `outputs/batch/` unless you choose another folder.
-Existing results are skipped unless **Overwrite** is on, so an interrupted batch can be
-restarted. **Stop** ends the batch after the current video.
+With **Random seed** on, each video gets its own seed. Videos that already have a result at
+that scale (with any seed, or with the fixed seed when it's off) are skipped unless
+**Overwrite** is on, so an interrupted batch can be restarted. With random seeds,
+**Overwrite** replaces the earlier result. **Stop** ends the batch after the current video.
 
 ### Memory profiles
 
@@ -107,8 +113,11 @@ The app is a Gradio server. When it's running, Pinokio shows its URL (normally
 
 | Endpoint | Inputs | Returns |
 |---|---|---|
-| `/upscale` | `video`, `scale` (`"2"`, `"2.25"` or `"4"`), `seed`, `overlap` (0–0.5), `target` (`"none"`, `"hd"`, `"fullhd"`, `"2k"`) | `[video, stats_html, [bicubic_frame, sr_frame]]` |
-| `/batch` | `files` (uploads, list), `paths` (folders/files on the app's machine, one per line), `scale`, `seed`, `overlap`, `target`, `output_folder` (`""` = default), `overwrite`, `subfolders` | `[log_markdown, gallery]` |
+| `/upscale` | `video`, `scale` (`"2"`, `"2.25"` or `"4"`), `seed`, `overlap` (0–0.5), `target` (`"none"`, `"hd"`, `"fullhd"`, `"2k"`), `random_seed` | `[video, stats_html, [bicubic_frame, sr_frame], seed_used]` |
+| `/batch` | `files` (uploads, list), `paths` (folders/files on the app's machine, one per line), `scale`, `seed`, `overlap`, `target`, `output_folder` (`""` = default), `overwrite`, `subfolders`, `random_seed` | `[log_markdown, gallery]` |
+
+`random_seed` defaults to `true`, like the checkbox: `seed` is then ignored and a new one is
+drawn every call. Pass `false` to use `seed`.
 
 Every `/upscale` call is also saved to `outputs/`. Calls are queued and run one at a time.
 
@@ -119,14 +128,18 @@ Every `/upscale` call is also saved to `outputs/`. Calls are queued and run one 
 from gradio_client import Client, handle_file
 
 client = Client("http://127.0.0.1:7860")
-video, stats, (bicubic, sr) = client.predict(
-    handle_file("clip.mp4"), "2", 42, 0.2, "none", api_name="/upscale"
+# random seed (the default); seed_used reproduces this result later
+video, stats, (bicubic, sr), seed_used = client.predict(
+    handle_file("clip.mp4"), "2", 0, 0.2, "none", True, api_name="/upscale"
 )
-print(video)  # local path of the downloaded mp4
+print(video, seed_used)  # local path of the downloaded mp4, and its seed
+
+# fixed seed
+video, *_ = client.predict(handle_file("clip.mp4"), "2", seed_used, 0.2, "none", False, api_name="/upscale")
 
 # folders and/or files on the machine running the app, one per line
 log, gallery = client.predict([], "/path/to/clips\n/path/to/one.mp4", "2", 42, 0.2, "none",
-                              "", False, False, api_name="/batch")
+                              "", False, False, True, api_name="/batch")
 print(log)
 ```
 
@@ -138,9 +151,10 @@ import { Client, handle_file } from "@gradio/client";
 
 const client = await Client.connect("http://127.0.0.1:7860");
 const clip = await (await fetch("https://example.com/clip.mp4")).blob();
-const result = await client.predict("/upscale", [handle_file(clip), "2", 42, 0.2, "none"]);
-const [video, stats] = result.data;
-console.log(video.url);
+// last argument: true = random seed, false = use the seed (42 here)
+const result = await client.predict("/upscale", [handle_file(clip), "2", 42, 0.2, "none", true]);
+const [video, stats, frames, seedUsed] = result.data;
+console.log(video.url, seedUsed);
 ```
 
 ### curl
@@ -151,9 +165,10 @@ URL=http://127.0.0.1:7860
 FILE=$(curl -s -F "files=@clip.mp4" $URL/gradio_api/upload | python -c 'import json,sys; print(json.load(sys.stdin)[0])')
 # 2. start the job
 ID=$(curl -s -X POST $URL/gradio_api/call/upscale -H 'Content-Type: application/json' \
-  -d "{\"data\": [{\"path\": \"$FILE\", \"meta\": {\"_type\": \"gradio.FileData\"}}, \"2\", 42, 0.2, \"none\"]}" \
+  -d "{\"data\": [{\"path\": \"$FILE\", \"meta\": {\"_type\": \"gradio.FileData\"}}, \"2\", 42, 0.2, \"none\", false]}" \
   | python -c 'import json,sys; print(json.load(sys.stdin)["event_id"])')
-# 3. wait for the result (server-sent events). data[0].url is the upscaled mp4
+# 3. wait for the result (server-sent events). data[0].url is the upscaled mp4, data[3] the seed
+#    (the last value in step 2: false = use seed 42, true = a random seed)
 curl -sN $URL/gradio_api/call/upscale/$ID
 ```
 

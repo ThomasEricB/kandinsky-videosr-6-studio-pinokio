@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import random
+import re
 import subprocess
 import sys
 import time
@@ -113,6 +115,83 @@ def process_file(sr: loader.VideoSR, source: Path, target: Path, scale: float, s
         "peak_memory_gib": peak_memory_gib(sr.device),
         "comparison": comparison_pair(video, frames),
     }
+
+
+SEED_LIMIT = 2**32
+# Gradio draws a read-only number like an editable one; grey the seed out while it is random.
+SEED_CSS = """
+.vsr-seed input:disabled { opacity: 0.45; cursor: not-allowed; }
+.vsr-seed:has(input:disabled) .label-wrap, .vsr-seed:has(input:disabled) [data-testid="block-info"] { opacity: 0.6; }
+"""
+
+
+def new_seed() -> int:
+    return random.randrange(SEED_LIMIT)
+
+
+def seed_controls(number_cls=None, **number_kwargs) -> tuple[gr.Checkbox, gr.Number]:
+    """A "Random seed" checkbox (on by default) above the seed field.
+
+    While it is on, every run draws a new seed and writes it into the field, which is then
+    read-only. Unticking it keeps the last run's seed there, ready to repeat that result.
+    """
+    number_cls = number_cls or gr.Number
+    randomize = gr.Checkbox(value=True, label="Random seed",
+                            info="A new seed every run. Untick to repeat a result: the field below keeps "
+                                 "the seed of the last run.")
+    seed = number_cls(**{**number_kwargs, "interactive": False, "elem_classes": ["vsr-seed"]})
+    randomize.change(lambda on: gr.update(interactive=not on), randomize, seed,
+                     queue=False, api_visibility="private")
+    return randomize, seed
+
+
+@contextlib.contextmanager
+def random_seed_in_space_ui(found: list):
+    """While the Space builds its UI, put seed_controls() where it creates its "Seed" field.
+
+    The Space's sr_demo/ui.py stays unmodified (Update git-pulls it), so its gr.Number call
+    for the seed is intercepted instead.
+    """
+    original = gr.Number
+
+    def number(*args, **kwargs):
+        if kwargs.get("label") == "Seed" and not args and not found:
+            found.append(seed_controls(original, **kwargs))
+            return found[-1][1]
+        return original(*args, **kwargs)
+
+    gr.Number = number
+    try:
+        yield
+    finally:
+        gr.Number = original
+
+
+def wire_random_seed(blocks: gr.Blocks, randomize: gr.Checkbox, seed: gr.Number) -> bool:
+    """Feed the checkbox to the Space's Upscale event and show the seed it used.
+
+    The event's inputs are (video, scale, seed, overlap, target); the checkbox becomes a
+    sixth input and the seed field an extra output. Returns False, leaving the event as it
+    is, if a Space update changed that layout.
+    """
+    for block_fn in blocks.fns.values():
+        if block_fn.fn is None or seed not in block_fn.inputs:
+            continue
+        if len(block_fn.inputs) != 5 or block_fn.inputs.index(seed) != 2:
+            return False
+        original = block_fn.fn
+
+        # Parameter names are the API's: /upscale(video, scale, seed, overlap, target, random_seed).
+        def upscale(video, scale, seed, overlap, target, random_seed=True,
+                    progress: gr.Progress = gr.Progress()):  # noqa: B008
+            seed = new_seed() if random_seed else int(seed or 0)
+            return (*original(video, scale, seed, overlap, target, progress=progress), seed)
+
+        block_fn.fn = upscale
+        block_fn.inputs.append(randomize)
+        block_fn.outputs.append(seed)
+        return True
+    return False
 
 
 def make_upscale(sr: loader.VideoSR, settings: loader.Settings):
@@ -218,32 +297,55 @@ def native_pick(kind: str) -> list[str]:
 
 
 def is_result(path: Path) -> bool:
-    import re
-
     return path.suffix.lower() == ".mp4" and re.search(r"_x(2|2\.25|4)_s\d+$", path.stem) is not None
 
 
-def plan_batch(sources, output_root: Path, scale: float, seed: int,
-               recursive: bool = False) -> tuple[list[tuple[Path, Path]], list[str]]:
-    """Turn picked folders and files into (source video, result path) pairs.
+_SEED_SUFFIX = re.compile(r"_s\d+$")
+
+
+def result_key(target: Path) -> Path:
+    """A result path without its seed: the same video at the same scale, whatever the seed."""
+    return target.with_name(_SEED_SUFFIX.sub("", target.stem))
+
+
+def earlier_results(target: Path) -> list[Path]:
+    """Results of the same video and scale already in the output folder, with any seed."""
+    key = result_key(target).name
+    if not target.parent.is_dir():
+        return []
+    return sorted(p for p in target.parent.glob(f"{glob_escape(key)}_s*.mp4")
+                  if p != target and result_key(p).name == key)
+
+
+def glob_escape(text: str) -> str:
+    return re.sub(r"([*?\[])", r"[\1]", text)
+
+
+def plan_batch(sources, output_root: Path, scale: float, seed: int | None,
+               recursive: bool = False) -> tuple[list[tuple[Path, Path, int]], list[str]]:
+    """Turn picked folders and files into (source video, result path, seed) triples.
+
+    `seed` None gives every video its own random seed.
 
     A folder's videos go to `output_root/<folder name>/` (keeping the subfolder layout when
     `recursive`); single files go straight into `output_root`. When scanning a folder, the
     output folder and earlier results of this app are left out, so results are never
     upscaled again. Files picked one by one are always used.
     """
-    pairs: list[tuple[Path, Path]] = []
+    pairs: list[tuple[Path, Path, int]] = []
     problems: list[str] = []
     taken: set[Path] = set()
     out = output_root.resolve()
 
-    def add(source: Path, target: Path) -> None:
+    def add(source: Path, target_dir: Path, stem: str) -> None:
+        video_seed = new_seed() if seed is None else seed
+        target = target_dir / f"{stem}_x{scale:g}_s{video_seed}.mp4"
         n = 2
-        while target in taken:
-            target = target.with_name(f"{source.stem}-{n}_x{scale:g}_s{seed}.mp4")
+        while result_key(target) in taken:
+            target = target_dir / f"{stem}-{n}_x{scale:g}_s{video_seed}.mp4"
             n += 1
-        taken.add(target)
-        pairs.append((source, target))
+        taken.add(result_key(target))
+        pairs.append((source, target, video_seed))
 
     for raw in sources:
         text = str(raw).strip()
@@ -260,9 +362,9 @@ def plan_batch(sources, output_root: Path, scale: float, seed: int,
                 problems.append(f"no videos to upscale in {path}")
             for video in videos:
                 relative = video.relative_to(path)
-                add(video, output_root / path.name / relative.parent / result_name(relative, scale, seed))
+                add(video, output_root / path.name / relative.parent, relative.stem)
         elif path.is_file() and path.suffix.lower() in loader.VIDEO_SUFFIXES:
-            add(path, output_root / result_name(path, scale, seed))
+            add(path, output_root, path.stem)
         elif path.is_file():
             problems.append(f"not a video: {path}")
         else:
@@ -295,7 +397,7 @@ def batch_tab(sr: loader.VideoSR, settings: loader.Settings) -> None:
                      "layout in the output folder. Single files and dropped videos are always upscaled.")
             scale = gr.Radio(SCALE_CHOICES, value="2", label="Upscale factor")
             with gr.Accordion("Advanced settings", open=False):
-                seed = gr.Number(value=42, label="Seed", precision=0, minimum=0)
+                randomize, seed = seed_controls(value=42, label="Seed", precision=0, minimum=0)
                 overlap = gr.Slider(0.0, 0.5, value=0.20, step=0.05, label="Tile overlap",
                                     info="Fraction of the tile size")
                 target = gr.Dropdown(TARGET_CHOICES, value="none", label="Downscale the result to")
@@ -320,8 +422,10 @@ def batch_tab(sr: loader.VideoSR, settings: loader.Settings) -> None:
     clear.click(lambda: ("", None), None, [paths, files], queue=False, api_visibility="private")
 
     def go(uploaded, paths_text, scale_value, seed_value, overlap_value, target_value, output_text,
-           overwrite_value, subfolders_value=False, progress: gr.Progress = gr.Progress()):  # noqa: B008
-        scale_value, seed_value = float(scale_value), int(seed_value or 0)
+           overwrite_value, subfolders_value=False, random_seed=True,
+           progress: gr.Progress = gr.Progress()):  # noqa: B008
+        scale_value = float(scale_value)
+        seed_value = None if random_seed else int(seed_value or 0)
         out_root = Path((output_text or "").strip() or default_out).expanduser()
         sources = (paths_text or "").splitlines()
         sources += [item if isinstance(item, str) else item.name for item in uploaded or []]
@@ -332,7 +436,8 @@ def batch_tab(sr: loader.VideoSR, settings: loader.Settings) -> None:
             message = "Add a folder or some videos first." + (f" ({'; '.join(problems)})" if problems else "")
             loader.log(f"✖ Batch not started - {message}")
             raise gr.Error(message, print_exception=False)
-        loader.log(f"■ Batch: {len(pairs)} video(s), ×{scale_value:g}, seed {seed_value} → {out_root}")
+        seed_text = "a random seed per video" if seed_value is None else f"seed {seed_value}"
+        loader.log(f"■ Batch: {len(pairs)} video(s), ×{scale_value:g}, {seed_text} → {out_root}")
 
         lines = [f"**{len(pairs)} video(s)** → `{out_root}`", ""]
         lines += [f"- ⚠️ {problem}" for problem in problems]
@@ -344,11 +449,15 @@ def batch_tab(sr: loader.VideoSR, settings: loader.Settings) -> None:
         counts = {"written": 0, "skipped": 0, "failed": 0}
         started = time.perf_counter()
         yield "\n".join(lines), done
-        for number, (source, target_path) in enumerate(pairs, start=1):
+        for number, (source, target_path, video_seed) in enumerate(pairs, start=1):
             loader.log(f"[{number}/{len(pairs)}] {source}")
-            if target_path.exists() and not overwrite_value:
+            # With random seeds a result from an earlier run has another seed in its name, so
+            # "already done" means any seed; with a fixed seed it means exactly this file.
+            earlier = earlier_results(target_path) if seed_value is None else []
+            existing = [target_path] if target_path.exists() else earlier[:1]
+            if existing and not overwrite_value:
                 counts["skipped"] += 1
-                loader.log(f"↷ Skipped, result exists: {target_path}")
+                loader.log(f"↷ Skipped, result exists: {existing[0]}")
                 lines.append(f"- `{source.name}`: skipped (exists)")
                 yield "\n".join(lines), done[-24:]
                 continue
@@ -358,12 +467,15 @@ def batch_tab(sr: loader.VideoSR, settings: loader.Settings) -> None:
                 progress((number - 1 + fraction) / len(pairs), desc=f"Video {number} of {len(pairs)}")
 
             try:
-                result = process_file(sr, source, target_path, scale_value, seed_value, float(overlap_value),
+                result = process_file(sr, source, target_path, scale_value, video_seed, float(overlap_value),
                                       target_value, report)
                 counts["written"] += 1
+                for old in earlier:  # overwrite on: the new result replaces those of earlier runs
+                    old.unlink(missing_ok=True)
+                    loader.log(f"  Replaced {old.name}")
                 (out_w, out_h) = result["output_hw"][::-1]
                 lines.append(f"- `{source.name}`: {out_w}×{out_h}, {result['frames']} frames, "
-                             f"{result['seconds']:.0f} s")
+                             f"seed {video_seed}, {result['seconds']:.0f} s")
                 if previewable:
                     done.append(str(target_path))
             except loader.OutOfMemory as error:
@@ -383,7 +495,7 @@ def batch_tab(sr: loader.VideoSR, settings: loader.Settings) -> None:
         yield "\n".join(lines), done[-24:]
 
     event = run.click(
-        go, [files, paths, scale, seed, overlap, target, output, overwrite, subfolders], [log, gallery],
+        go, [files, paths, scale, seed, overlap, target, output, overwrite, subfolders, randomize], [log, gallery],
         api_name="batch",
     )
     stop.click(None, cancels=[event], queue=False, api_visibility="private")
@@ -421,7 +533,11 @@ def main() -> None:
 
     ui.upscale_on_gpu = make_upscale(sr, settings)
     space_settings = DemoSettings(device=str(sr.device))
-    upscale = ui.build_demo(EngineState(), space_settings)
+    found: list = []
+    with random_seed_in_space_ui(found):
+        upscale = ui.build_demo(EngineState(), space_settings)
+    if not (found and wire_random_seed(upscale, *found[0])):
+        loader.log("⚠ The Space's UI changed: the Random seed option is not available on the Upscale tab")
     log_failures(upscale)
     with gr.Blocks(title="Kandinsky VideoSR 6.0 Studio", fill_width=True, delete_cache=(3600, 3600)) as root:
         with gr.Tabs():
@@ -434,7 +550,7 @@ def main() -> None:
 
     root.queue(default_concurrency_limit=1).launch(
         theme=ui.theme(),
-        css=ui.CSS,
+        css=ui.CSS + SEED_CSS,
         allowed_paths=[str(space_settings.assets_dir), str(space_settings.examples_dir), str(settings.output_dir)],
         ssr_mode=False,
     )
