@@ -730,7 +730,9 @@ def smaller_window(window: int) -> int | None:
     return max(MIN_WINDOW_FRAMES, align_frames(window * 2 // 3))
 
 
-ProgressHook = Callable[[str, int, int], None]  # (phase, done, total)
+# (phase, tiles done, total): "encode", "tiles", or what the current tile is doing
+# ("denoising step 1 of 2", "decoding").
+ProgressHook = Callable[[str, int, int], None]
 
 
 class VideoSR:
@@ -963,13 +965,20 @@ class VideoSR:
                 tile_latents = math.sqrt(1 - noise_scale**2) * lq + noise_scale * noise
                 self.scheduler.set_timesteps(NUM_STEPS, device=self.device)
                 with self.residency.use(self.transformer), torch.no_grad():
-                    for t in self.scheduler.timesteps:
+                    for step, t in enumerate(self.scheduler.timesteps, 1):
+                        # A tile can take minutes on a Mac or the CPU: show where it is.
+                        bar.set_postfix_str(f"tile {indices[-1] + 1}: denoising step {step}/{NUM_STEPS}")
+                        if progress:
+                            progress(f"denoising step {step} of {NUM_STEPS}", done_before + start, total)
                         anchor = torch.zeros_like(tile_latents)  # the release is anchor-free
                         anchor_mask = torch.zeros((*tile_latents.shape[:-1], 1), dtype=self.dtype, device=self.device)
                         model_input = torch.cat([tile_latents, anchor, anchor_mask], dim=-1)
                         prediction = self.transformer(hidden_states=model_input, timestep=t.expand(len(indices)),
                                                       return_dict=False)[0]
                         tile_latents = self.scheduler.step(prediction, t, tile_latents, return_dict=False)[0]
+                bar.set_postfix_str(f"tile {indices[-1] + 1}: decoding")
+                if progress:
+                    progress("decoding", done_before + start, total)
                 with self.residency.use(self.vae), torch.no_grad():
                     decoded = self._decode(tile_latents.permute(0, 4, 1, 2, 3))
                 for tile, index in zip(decoded, indices):

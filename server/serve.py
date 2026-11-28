@@ -320,6 +320,8 @@ def make_upscale(sr: loader.VideoSR, settings: loader.Settings):
         def report(phase: str, done: int, total: int) -> None:
             if phase == "encode":
                 progress(0, desc="Encoding the clip")
+            elif phase != "tiles":  # what the tile being worked on is doing
+                progress((done, total), desc=f"Super-resolving tile {done + 1} of {total}: {phase}", unit="tiles")
             else:
                 progress((done, total), desc=f"Super-resolving tile {done} of {total}", unit="tiles")
 
