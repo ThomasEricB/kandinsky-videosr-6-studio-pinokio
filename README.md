@@ -249,7 +249,8 @@ through diffusers' Kandinsky 6 SR components with its own tile loop instead:
 - Clips too long for the GPU are split into overlapping time windows (see *Long clips on
   small GPUs*), each with its slice of the whole clip's noise, and crossfaded together.
 - The KVAE decodes 4 frames at a time instead of 16 (16 needs over 25 GB for one tile, and
-  the output is the same). Where memory is short it also decodes in vertical strips, cross-faded like
+  the output is the same). Decoding is about two thirds of a tile's time on an NVIDIA GPU, so
+  in `full` its decoder is compiled too, which makes it 25% faster with the same pixels. Where memory is short it also decodes in vertical strips, cross-faded like
   the official package does.
 - `server/sparse_attention.py` computes NABLA attention without flex attention: a group of
   query blocks attends to the key blocks any of them selected, through plain

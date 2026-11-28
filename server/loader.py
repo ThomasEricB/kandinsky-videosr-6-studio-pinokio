@@ -514,6 +514,11 @@ def load(settings: Settings | None = None):
         else:
             transformer.compile_repeated_blocks(fullgraph=True)
         notes.append("The first run compiles the attention kernels (about a minute); later runs reuse them.")
+        if profile == "full" and device.type == "cuda":
+            # Fuses the KVAE decoder's float32 norms, casts and activations around its convolutions:
+            # decoding, two thirds of a tile's time on an RTX 5090, gets 25% faster, with the same
+            # pixels (68.6 dB) and 1.3 GB more peak memory at 12 s, which only `full` has to spare.
+            vae.decoder.compile(dynamic=False)
 
     _empty_cache(device)
     tile_batch = max(1, int(settings.tile_batch)) if settings.tile_batch.isdigit() else 1
@@ -803,12 +808,24 @@ class VideoSR:
         spans = spatial_decode_spans(width, min(self.report.vae_strips, width), VAE_STRIP_OVERLAP)
         parts = []
         for start, end in spans:
-            video = self.vae.decode(latents[..., start:end], return_dict=False)[0]
+            video = self._decode_strip(latents[..., start:end])
             pixels = ((video.float() + 1) * 128).clamp_(0, 255)
             del video
             parts.append(pixels if len(spans) == 1 else pixels.half().cpu())
             del pixels
         return parts[0] if len(parts) == 1 else blend_spatial_decode(parts, spans, width, VAE_STRIP_OVERLAP)
+
+    def _decode_strip(self, latents: torch.Tensor) -> torch.Tensor:
+        try:
+            return self.vae.decode(latents, return_dict=False)[0]
+        except Exception as error:
+            if _is_oom(error) or getattr(self.vae.decoder, "_compiled_call_impl", None) is None:
+                raise
+            # The compiled decoder failed to build or run: decode eagerly from now on (same pixels).
+            log(f"  compiled KVAE decoder failed ({describe_error(error).splitlines()[0][:200]}): "
+                "decoding uncompiled from now on")
+            self.vae.decoder._compiled_call_impl = None
+            return self.vae.decode(latents, return_dict=False)[0]
 
     def upscale(self, video: torch.Tensor, resolution_scale: float, seed: int = 42, overlap: float = 0.2,
                 progress: ProgressHook | None = None, sink: Callable | None = None) -> torch.Tensor | None:
