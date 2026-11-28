@@ -16,9 +16,10 @@ UI and adds:
 - **Memory profiles.** The Space needs a 96 GB ZeroGPU slot and peaks at 51 GB. Here a
   768×512 → 1536×1024 clip peaks at 19 GB in `full`, 10 GB in `low` and 6 GB in `minimum`,
   with the same output.
-- **Apple Silicon, CPU and GPUs without Triton.** The model's NABLA sparse attention normally
-  needs `torch.compile` with Triton. Where that isn't available, an exact re-implementation
-  on plain PyTorch attention takes over (see *How it works*).
+- **Apple Silicon, CPU and GPUs without Triton.** The model's NABLA sparse attention runs
+  through compiled flex attention: Triton kernels on NVIDIA/AMD/Intel, Metal kernels on Apple
+  Silicon (PyTorch 2.13+). Where neither compiles, an exact re-implementation on plain
+  PyTorch attention takes over (see *How it works*).
 - **Saved results.** Every upscale is written to `outputs/`.
 - **Batch mode** in the web UI, for whole folders or many files.
 
@@ -132,7 +133,7 @@ On Apple Silicon, memory is shared, so `low` and `minimum` would save nothing; t
 |---|---|---|
 | `VSR_PROFILE` | `auto` `full` `low` `minimum` `cpu` | `auto` |
 | `VSR_DEVICE` | `auto` `cuda` `cuda:1` `xpu` `mps` `cpu` | `auto` |
-| `VSR_ATTENTION` | `auto` `flex` `sparse` | `auto` (`flex` where Triton works) |
+| `VSR_ATTENTION` | `auto` `flex` `sparse` | `auto` (`flex` where it compiles: Triton or Metal) |
 | `VSR_VAE_STRIPS` | `auto` or 1–8 | `auto` (1 if the GPU has room, else 2; 4 in `minimum`) |
 | `VSR_WINDOW_SECONDS` | `auto`, `0` (whole clip) or seconds per window | `auto` (whole clip if it fits) |
 | `VSR_VRAM_LIMIT` | `auto` or the most GPU memory to use, in GB | `auto` (all the free memory) |
@@ -215,10 +216,14 @@ curl -sN $URL/gradio_api/call/upscale/$ID
   shortest window (1.7 s) did not fit.
   Other GPU apps running at the same time count against the free memory: the profile is
   picked from what is free at startup, the windows from what is free when each run starts.
-- **"Flex attention did not compile"** at startup: Triton can't build kernels on this machine,
-  so the slower Triton-free attention is used. On Windows, reinstall (it installs `triton-windows`).
+- **"Flex attention did not compile"** at startup: Triton (or, on a Mac, Metal) can't build
+  kernels on this machine, so the slower compiler-free attention is used. On Windows, reinstall
+  (it installs `triton-windows`); on a Mac, Update and reinstall to get PyTorch 2.13.
+- **"Flex attention failed on a real tile"** during a run: the compiled kernels passed the
+  startup check but not a full-size tile. The run carries on with the compiler-free attention
+  (same result, slower); please report the message.
 - **Very slow on a GPU**: check the System tab. `Attention: block-sparse SDPA` is the
-  Triton-free path, which is roughly 40× slower on an NVIDIA GPU than compiled flex attention.
+  compiler-free path, which is roughly 10× slower per pass on an NVIDIA GPU than compiled flex attention.
 - **Logs**: `logs/api/start.js/latest` (Pinokio's terminal shows the same).
 - **Free the disk space of the model**: after **Reset**, run `hf cache delete` in Pinokio's
   terminal and select `kandinskylab/Kandinsky-6.0-VSR-2.0-distilled2steps-Diffusers`.

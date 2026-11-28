@@ -7,8 +7,8 @@ for a x2 run). This module runs the same weights through the Diffusers port of t
   * device detection (CUDA, ROCm, Intel XPU, Apple MPS, CPU);
   * memory profiles: everything on the GPU, one model at a time, or weights streamed from
     system RAM block by block;
-  * NABLA sparse attention without flex attention where Triton is missing (Mac, CPU,
-    Windows without triton-windows), see sparse_attention.py;
+  * NABLA sparse attention without flex attention where it can't be compiled (CPU, Windows
+    without triton-windows, PyTorch older than 2.13 on a Mac), see sparse_attention.py;
   * a tile loop (adapted from the Diffusers pipeline) whose output canvas lives in system
     RAM, so the GPU only ever holds one 512x768 tile, and which reports progress.
 
@@ -19,7 +19,7 @@ Settings come from environment variables (Pinokio's ENVIRONMENT file or the Star
 
     VSR_PROFILE     auto | full | low | minimum | cpu
     VSR_DEVICE      auto | cuda | cuda:1 | xpu | mps | cpu
-    VSR_ATTENTION   auto | flex | sparse          (auto = flex where Triton works)
+    VSR_ATTENTION   auto | flex | sparse          (auto = flex where it compiles: Triton or Metal)
     VSR_DTYPE       bf16 | fp16 | fp32
     VSR_TILE_BATCH  1 | 2 | ...                   (tiles per transformer call)
     VSR_VAE_STRIPS  auto | 1 | 2 | 3 | 4          (KVAE decode strips; auto = what the profile says)
@@ -235,7 +235,12 @@ def vae_strips_for(profile: str, device: torch.device) -> int:
 
 
 def triton_works(device: torch.device) -> bool:
-    """Whether torch.compile can generate GPU kernels here (needed for fast flex attention)."""
+    """Whether torch.compile can generate GPU kernels here (needed for fast flex attention).
+
+    Apple GPUs need no Triton: PyTorch 2.13 compiles flex attention to Metal shaders.
+    """
+    if device.type == "mps":
+        return tuple(int(part) for part in re.findall(r"\d+", torch.__version__)[:2]) >= (2, 13)
     if device.type not in ("cuda", "xpu"):
         return False
     if importlib.util.find_spec("triton") is None:
@@ -264,6 +269,8 @@ def flex_compile_problem(device: torch.device) -> str | None:
                                                    kernel_options=sparse_attention.FLEX_KERNEL_OPTIONS)
         if device.type == "cuda":
             torch.cuda.synchronize(device)
+        elif device.type == "mps":
+            torch.mps.synchronize()
         return None
     except Exception as exc:  # noqa: BLE001 - any failure means "use the fallback"
         return describe_error(exc).splitlines()[0][:200]
@@ -301,7 +308,8 @@ class LoadReport:
 
     def lines(self) -> list[str]:
         attention = {
-            "flex": "NABLA sparse, flex attention compiled with Triton",
+            "flex": ("NABLA sparse, flex attention compiled to Metal" if self.device.type == "mps"
+                     else "NABLA sparse, flex attention compiled with Triton"),
             "sparse": "NABLA sparse, block-gathered SDPA (no Triton needed)",
         }[self.attention]
         return [
@@ -453,7 +461,8 @@ def load(settings: Settings | None = None):
     if attention == "auto":
         attention = "flex" if triton_works(device) else "sparse"
     if attention == "flex" and not triton_works(device):
-        notes.append("Flex attention needs Triton on a GPU, which is not available here: using block-sparse SDPA.")
+        notes.append("Flex attention needs Triton on a GPU, or PyTorch 2.13+ on a Mac, which is not available "
+                     "here: using block-sparse SDPA.")
         attention = "sparse"
     if attention == "flex":
         problem = flex_compile_problem(device)
@@ -496,9 +505,11 @@ def load(settings: Settings | None = None):
         # Flex attention must run compiled: eager flex materialises the whole attention matrix.
         import sparse_attention
 
-        if profile == "minimum":
+        if profile == "minimum" or device.type == "mps":
             # Group offloading moves weights from inside hooks that Dynamo cannot trace, so only
             # the attention call itself is compiled (about 1.5x slower per pass than whole blocks).
+            # On Apple GPUs whole-block compiles are untested, while this call is checked at
+            # startup and falls back to the block-sparse SDPA if it ever fails on a real tile.
             sparse_attention.install_processor(transformer, sparse_attention.CompiledFlexAttnProcessor)
         else:
             transformer.compile_repeated_blocks(fullgraph=True)

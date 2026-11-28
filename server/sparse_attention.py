@@ -131,6 +131,7 @@ def install(transformer: torch.nn.Module) -> int:
 
 
 _compiled_flex = None
+_flex_failed: str | None = None  # why compiled flex failed on a real tile, if it did
 FLEX_KERNEL_OPTIONS = {"BLOCK_M": BLOCK, "BLOCK_N": BLOCK}
 
 
@@ -163,11 +164,25 @@ class CompiledFlexAttnProcessor:
         key = k6sr.apply_rotary(key, rotary_emb)
 
         q, k, v = (t.transpose(1, 2) for t in (query, key, value))  # (B, heads, S, D)
-        block_mask = k6sr.nabla_block_mask(q, k, sparse_params["sta_mask"], thr=sparse_params["threshold"])
-        # The NABLA mask uses 64-token blocks; Inductor's default tiles can be 128, which it rejects.
-        hidden_states = compiled_flex_attention()(
-            q, k, v, block_mask=block_mask, kernel_options=FLEX_KERNEL_OPTIONS
-        ).transpose(1, 2)
+        global _flex_failed
+        if not _flex_failed:
+            try:
+                block_mask = k6sr.nabla_block_mask(q, k, sparse_params["sta_mask"], thr=sparse_params["threshold"])
+                # The NABLA mask uses 64-token blocks; Inductor's default tiles can be 128, which it rejects.
+                hidden_states = compiled_flex_attention()(
+                    q, k, v, block_mask=block_mask, kernel_options=FLEX_KERNEL_OPTIONS
+                ).transpose(1, 2)
+                return attn.out_layer(hidden_states.flatten(2, 3))
+            except Exception as error:  # noqa: BLE001 - anything but running out of memory: fall back
+                if "out of memory" in str(error).lower():
+                    raise
+                # The startup check compiles a tiny mask; a real tile can still fail (e.g. a
+                # Metal kernel limit). The sparse SDPA computes the same thing, only slower.
+                _flex_failed = str(error).splitlines()[0][:200] if str(error) else type(error).__name__
+                print(f"Flex attention failed on a real tile ({_flex_failed}): "
+                      "switching to block-sparse SDPA for the rest of this session.", flush=True)
+        selection = nabla_block_selection(q, k, sparse_params["sta_mask"], sparse_params["threshold"])
+        hidden_states = block_sparse_attention(q, k, v, selection).transpose(1, 2)
         return attn.out_layer(hidden_states.flatten(2, 3))
 
 

@@ -20,9 +20,10 @@ VSR_DEVICE=auto
 
 #####################################################################################
 #
-# VSR_ATTENTION: auto (flex where Triton works, otherwise sparse), flex or sparse.
-#   flex    PyTorch flex attention compiled with Triton (NVIDIA/AMD/Intel GPUs), fastest
-#   sparse  the same attention as block-gathered SDPA, no compiler needed (Mac, CPU)
+# VSR_ATTENTION: auto (flex where it compiles, otherwise sparse), flex or sparse.
+#   flex    PyTorch flex attention compiled with Triton (NVIDIA/AMD/Intel GPUs) or to
+#           Metal (Apple Silicon, PyTorch 2.13+), fastest
+#   sparse  the same attention as block-gathered SDPA, no compiler needed (CPU)
 #
 #####################################################################################
 VSR_ATTENTION=auto
