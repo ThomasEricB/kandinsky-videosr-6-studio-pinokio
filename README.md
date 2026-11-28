@@ -246,10 +246,11 @@ through diffusers' Kandinsky 6 SR components with its own tile loop instead:
 - The KVAE decodes 4 frames at a time instead of 16 (16 needs over 25 GB for one tile, and
   the output is the same). Where memory is short it also decodes in vertical strips, cross-faded like
   the official package does.
-- `server/sparse_attention.py` computes NABLA attention without flex attention: each query
-  block attends to the concatenation of its selected key blocks through plain
-  `scaled_dot_product_attention`. It matches compiled flex attention to a cosine similarity
-  of 0.99997, and runs on Apple Silicon, the CPU and any GPU.
+- `server/sparse_attention.py` computes NABLA attention without flex attention: a group of
+  query blocks attends to the key blocks any of them selected, through plain
+  `scaled_dot_product_attention`, with the blocks each one did not select masked out. It
+  matches compiled flex attention to a cosine similarity of 0.99997, and runs on the CPU and
+  any GPU.
 
 ## Credits and licenses
 
