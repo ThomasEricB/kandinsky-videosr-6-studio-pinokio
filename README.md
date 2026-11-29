@@ -17,9 +17,10 @@ UI and adds:
   768×512 → 1536×1024 clip peaks at 19 GB in `full`, 10 GB in `low` and 6 GB in `minimum`,
   with the same output.
 - **Apple Silicon, CPU and GPUs without Triton.** The model's NABLA sparse attention runs
-  through compiled flex attention: Triton kernels on NVIDIA/AMD/Intel, Metal kernels on Apple
-  Silicon (PyTorch 2.13+). Where neither compiles, an exact re-implementation on plain
-  PyTorch attention takes over (see *How it works*).
+  through compiled flex attention with Triton on NVIDIA/AMD/Intel. On Apple Silicon, the CPU
+  and where Triton is missing, an exact re-implementation on plain PyTorch attention takes
+  over (see *How it works*). Flex attention compiled to Metal (PyTorch 2.13+) can be turned on
+  with `VSR_ATTENTION=flex`, but it froze a Mac in testing, so it is off by default.
 - **Saved results.** Every upscale is written to `outputs/`.
 - **Batch mode** in the web UI, for whole folders or many files.
 
@@ -150,7 +151,7 @@ On Apple Silicon, memory is shared, so `low` and `minimum` would save nothing; t
 |---|---|---|
 | `VSR_PROFILE` | `auto` `full` `low` `minimum` `cpu` | `auto` |
 | `VSR_DEVICE` | `auto` `cuda` `cuda:1` `xpu` `mps` `cpu` | `auto` |
-| `VSR_ATTENTION` | `auto` `flex` `sparse` | `auto` (`flex` where it compiles: Triton or Metal) |
+| `VSR_ATTENTION` | `auto` `flex` `sparse` | `auto` (`flex` where Triton works; `sparse` on Apple Silicon) |
 | `VSR_VAE_STRIPS` | `auto` or 1–8 | `auto` (1 if the GPU has room, else 2; 4 in `minimum`) |
 | `VSR_WINDOW_SECONDS` | `auto`, `0` (whole clip) or seconds per window | `auto` (whole clip if it fits) |
 | `VSR_VRAM_LIMIT` | `auto` or the most GPU memory to use, in GB | `auto` (all the free memory) |

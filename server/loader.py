@@ -483,7 +483,10 @@ def load(settings: Settings | None = None):
 
     attention = settings.attention
     if attention == "auto":
-        attention = "flex" if triton_works(device) else "sparse"
+        # Not on Apple GPUs: there the Metal flex kernel froze a 64 GB Mac during the first
+        # denoising pass of a small 4-tile clip, while the block-sparse SDPA runs (slower) without
+        # trouble. VSR_ATTENTION=flex still turns it on.
+        attention = "flex" if triton_works(device) and device.type != "mps" else "sparse"
     if attention == "flex" and not triton_works(device):
         notes.append("Flex attention needs Triton on a GPU, or PyTorch 2.13+ on a Mac, which is not available "
                      "here: using block-sparse SDPA.")
