@@ -26,6 +26,7 @@ import torch.nn.functional as F
 from diffusers.models.transformers import transformer_kandinsky6_sr as k6sr
 
 BLOCK = 64  # NABLA block size in tokens (8x8 spatial neighbourhood)
+YIELD = None  # called after every chunk of block_sparse_attention, if set (loader.install_gpu_yield)
 
 
 def nabla_block_selection(query: torch.Tensor, key: torch.Tensor, sta: torch.Tensor, threshold: float) -> torch.Tensor:
@@ -48,7 +49,8 @@ def _group_size(device: torch.device, heads: int, dim: int, width: int, blocks: 
     """Query blocks per SDPA call, so its mask, scores and gathered keys stay near the budget."""
     budget_mb = float(os.environ.get("VSR_SPARSE_CHUNK_MB", "0") or 0)
     if budget_mb <= 0:
-        budget_mb = 2048 if device.type == "cpu" else 3072
+        # Apple GPUs also draw the screen: smaller chunks keep each stretch of GPU work short.
+        budget_mb = {"cpu": 2048, "mps": 768}.get(device.type, 3072)
     # The token mask (bool) and the score matrix SDPA may materialise (fp32 worst case).
     per_block = heads * BLOCK * width * BLOCK * (1 + 4)
     return max(1, min(blocks, int(budget_mb * 2**20 // per_block)))
@@ -94,6 +96,8 @@ def block_sparse_attention(
         out[:, :, start * BLOCK:stop * BLOCK] = F.scaled_dot_product_attention(
             query[:, :, start * BLOCK:stop * BLOCK], kk, vv, attn_mask=mask)
         del kk, vv, mask, allowed
+        if YIELD is not None:
+            YIELD()
     return out
 
 

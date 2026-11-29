@@ -31,6 +31,17 @@ VSR_ATTENTION=auto
 
 #####################################################################################
 #
+# VSR_GPU_YIELD: auto (on for Apple Silicon), on or off.
+#   On a Mac the screen is drawn by the same GPU, so a run that keeps it busy makes the
+#   whole machine seem to hang. When on, the app waits for the GPU and pauses 4 ms about
+#   20 times a second, so macOS can draw. A few percent slower; same output. On NVIDIA it
+#   only works with VSR_ATTENTION=sparse.
+#
+#####################################################################################
+VSR_GPU_YIELD=auto
+
+#####################################################################################
+#
 # VSR_VAE_STRIPS: auto = 1 where the GPU has room for it, otherwise 2 (minimum: 4). The KVAE
 # decodes each tile in this many vertical strips, cross-faded over 64 px; more strips = less
 # memory and a little more time, with the same output.

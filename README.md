@@ -157,6 +157,7 @@ On Apple Silicon, memory is shared, so `low` and `minimum` would save nothing; t
 | `VSR_VRAM_LIMIT` | `auto` or the most GPU memory to use, in GB | `auto` (all the free memory) |
 | `VSR_TILE_BATCH` | tiles per transformer pass | `1` |
 | `VSR_OUTPUT_DIR` | a folder | `outputs/` |
+| `VSR_GPU_YIELD` | `auto` `on` `off` | `auto` (on for Apple Silicon: hands the GPU back to macOS about 20 times a second so the Mac stays usable during a run) |
 
 The **System** tab in the web UI shows which device, profile and attention are in use.
 

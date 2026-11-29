@@ -24,6 +24,7 @@ Settings come from environment variables (Pinokio's ENVIRONMENT file or the Star
     VSR_TILE_BATCH  1 | 2 | ...                   (tiles per transformer call)
     VSR_VAE_STRIPS  auto | 1 | 2 | 3 | 4          (KVAE decode strips; auto = what the profile says)
     VSR_OUTPUT_DIR  folder for saved results (default: <launcher>/outputs)
+    VSR_GPU_YIELD   auto | on | off               (auto = on for Apple GPUs; see install_gpu_yield)
 """
 
 from __future__ import annotations
@@ -101,6 +102,7 @@ class Settings:
     tile_batch: str = field(default_factory=lambda: _env("VSR_TILE_BATCH", "1"))
     vae_strips: str = field(default_factory=lambda: _env("VSR_VAE_STRIPS", "auto").lower())
     window: str = field(default_factory=lambda: _env("VSR_WINDOW_SECONDS", "auto").lower())
+    gpu_yield: str = field(default_factory=lambda: _env("VSR_GPU_YIELD", "auto").lower())
     vram_limit: str = field(default_factory=lambda: _env("VSR_VRAM_LIMIT", "auto").lower())
     output_dir: Path = field(
         default_factory=lambda: Path(_env("VSR_OUTPUT_DIR", str(LAUNCHER_DIR / "outputs"))).expanduser().resolve()
@@ -283,6 +285,51 @@ def flex_compile_problem(device: torch.device) -> str | None:
         return describe_error(exc).splitlines()[0][:200]
 
 
+def _gpu_yield(*_args) -> None:
+    global _GPU_YIELD_LAST
+    device = _GPU_YIELD_DEVICE
+    if device is None or time.perf_counter() - _GPU_YIELD_LAST < GPU_YIELD_EVERY_SECONDS:
+        return
+    if device.type == "mps":
+        torch.mps.synchronize()
+    elif device.type == "cuda":
+        torch.cuda.synchronize(device)
+    time.sleep(GPU_YIELD_SECONDS)
+    _GPU_YIELD_LAST = time.perf_counter()
+
+
+_GPU_YIELD_DEVICE: torch.device | None = None
+_GPU_YIELD_LAST = 0.0
+
+
+def install_gpu_yield(device: torch.device, *models: torch.nn.Module) -> int:
+    """Let the rest of the machine use the GPU between blocks; returns how many hooks were added.
+
+    On a Mac the screen is drawn by the same GPU, and PyTorch keeps it fed with work as fast
+    as it can queue it, so macOS barely gets a turn and the whole machine seems to hang while
+    a tile runs. After transformer, KVAE and upscaler blocks (and chunks of the block-sparse
+    attention), at most every 50 ms, it waits for the GPU to finish and pauses 4 ms: about 20
+    turns a second for the rest of the machine, for a few percent of speed.
+    """
+    global _GPU_YIELD_DEVICE
+    from diffusers.models.autoencoders.autoencoder_kandinsky6_sr import Kandinsky6SRResnetBlock3D
+    from diffusers.models.latent_upscaler.latent_upscaler_kandinsky6_sr import Kandinsky6SRLatentUpscalerResidualBlock
+    from diffusers.models.transformers.transformer_kandinsky6_sr import Kandinsky6SRTransformerBlock
+
+    import sparse_attention
+
+    _GPU_YIELD_DEVICE = device
+    sparse_attention.YIELD = _gpu_yield
+    blocks = (Kandinsky6SRTransformerBlock, Kandinsky6SRResnetBlock3D, Kandinsky6SRLatentUpscalerResidualBlock)
+    hooks = 0
+    for model in models:
+        for module in model.modules():
+            if isinstance(module, blocks):
+                module.register_forward_hook(_gpu_yield)
+                hooks += 1
+    return hooks
+
+
 def k6sr_attention_class():
     from diffusers.models.transformers.transformer_kandinsky6_sr import Kandinsky6SRAttention
 
@@ -412,6 +459,9 @@ CAP_MARGIN_GB = 0.25  # for memory the allocator doesn't see (kernels, driver)
 # so a run that needs too much swaps until the Mac freezes. Capped, it fails with an
 # out-of-memory error instead, which the window and decode retries recover from.
 MPS_MEMORY_FRACTION = 0.9
+# How long the GPU is left to the rest of the machine after each block (see install_gpu_yield).
+GPU_YIELD_SECONDS = 0.004
+GPU_YIELD_EVERY_SECONDS = 0.05  # at most this often: ~20 turns a second for the screen
 
 
 def can_cap(device: torch.device) -> bool:
@@ -555,6 +605,16 @@ def load(settings: Settings | None = None):
             # decoding, two thirds of a tile's time on an RTX 5090, gets 25% faster, with the same
             # pixels (68.6 dB) and 1.3 GB more peak memory at 12 s, which only `full` has to spare.
             vae.decoder.compile(dynamic=False)
+
+    gpu_yield = settings.gpu_yield == "on" or (settings.gpu_yield == "auto" and device.type == "mps")
+    if gpu_yield and attention == "flex" and device.type != "mps":
+        # Compiled blocks would trace the pause into their graphs (and fullgraph forbids it).
+        notes.append("VSR_GPU_YIELD needs VSR_ATTENTION=sparse here (flex compiles whole blocks): off.")
+        gpu_yield = False
+    if gpu_yield and device.type in ("mps", "cuda"):
+        install_gpu_yield(device, transformer, vae, bank)
+        notes.append("GPU sharing on: the GPU is handed back to the system between blocks, so the "
+                     "machine stays usable while a tile runs (a few percent slower; VSR_GPU_YIELD=off).")
 
     _empty_cache(device)
     tile_batch = max(1, int(settings.tile_batch)) if settings.tile_batch.isdigit() else 1
