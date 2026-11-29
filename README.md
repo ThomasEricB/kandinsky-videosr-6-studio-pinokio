@@ -103,6 +103,23 @@ sources). Time grows with the length. On an RTX 5090 each 15 s window of one 768
 tile took about 40 s, so ×2 of a 768×512 video (9 tiles) comes to about 6 minutes per 15 s, or
 roughly 25 minutes per minute of video (an estimate from those measurements).
 
+### Blending tiles in latent space (experimental)
+
+The model upscales overlapping 768×512 tiles, and normally each tile is decoded back to
+pixels on its own and the overlaps are blended as pixels, as in the official pipeline. Tick
+**Blend tiles in latent space (faster rendering, shorter wait) (experimental)** (in
+**Advanced settings** on the Upscale tab, and on the Batch tab) to blend the tiles' latents
+instead and decode each frame once, in parts as large as the free GPU memory allows:
+
+- **Faster:** an overlap is decoded once instead of once per tile. A 12 s ×4 clip (384×256 →
+  1536×1024, 9 tiles) took 181 s instead of 260 s on an RTX 5090, decoding 79 s instead of
+  154 s. The first run of a clip size compiles the decoder for its parts (about 40 s more).
+- **Sharper overlaps:** blending the pixels of tiles that each drew their own fine detail
+  averages that detail away. With pixel blending the 4-tile overlaps of that clip kept less
+  than half the detail of the single-tile areas; in latent space they keep all of it.
+- **What changes:** only the overlaps (38.7 dB against pixel blending there; a single-tile
+  clip comes out the same). It may add a little fine grain where tiles meet. Off by default.
+
 ### Batch mode
 
 The **Batch** tab upscales many videos in one go. Add folders or files with the buttons
@@ -149,12 +166,14 @@ The app is a Gradio server. When it's running, Pinokio shows its URL (normally
 
 | Endpoint | Inputs | Returns |
 |---|---|---|
-| `/upscale` | `video`, `scale` (`"2"`, `"2.25"` or `"4"`), `seed`, `overlap` (0–0.5), `target` (`"none"`, `"hd"`, `"fullhd"`, `"2k"`), `random_seed`, `no_length_limit` | `[video, stats_html, [bicubic_frame, sr_frame], seed_used]` |
-| `/batch` | `files` (uploads, list), `paths` (folders/files on the app's machine, one per line), `scale`, `seed`, `overlap`, `target`, `output_folder` (`""` = default), `overwrite`, `subfolders`, `random_seed`, `no_length_limit` | `[log_markdown, gallery]` |
+| `/upscale` | `video`, `scale` (`"2"`, `"2.25"` or `"4"`), `seed`, `overlap` (0–0.5), `target` (`"none"`, `"hd"`, `"fullhd"`, `"2k"`), `random_seed`, `no_length_limit`, `latent_stitch` | `[video, stats_html, [bicubic_frame, sr_frame], seed_used]` |
+| `/batch` | `files` (uploads, list), `paths` (folders/files on the app's machine, one per line), `scale`, `seed`, `overlap`, `target`, `output_folder` (`""` = default), `overwrite`, `subfolders`, `random_seed`, `no_length_limit`, `latent_stitch` | `[log_markdown, gallery]` |
 
 `random_seed` defaults to `true`, like the checkbox: `seed` is then ignored and a new one is
 drawn every call. Pass `false` to use `seed`. `no_length_limit` defaults to `false` (cut at 15 s); pass
-`true` to upscale the whole video, streamed to disk.
+`true` to upscale the whole video, streamed to disk. `latent_stitch` defaults to `false` (tiles
+blended as pixels, like the official pipeline); pass `true` to blend them in latent space (see
+*Blending tiles in latent space*).
 
 Every `/upscale` call is also saved to `outputs/`. Calls are queued and run one at a time.
 
@@ -252,6 +271,10 @@ through diffusers' Kandinsky 6 SR components with its own tile loop instead:
   the output is the same). Decoding is about two thirds of a tile's time on an NVIDIA GPU, so
   in `full` its decoder is compiled too, which makes it 25% faster with the same pixels. Where memory is short it also decodes in vertical strips, cross-faded like
   the official package does.
+- With latent blending on, the denoised tiles' latents are Hann-blended into the whole
+  frame's in system RAM and decoded in equal patches sized from the free GPU memory (about
+  5–6 MB per latent pixel), cross-faded over 4 latents like the strips; one patch size per
+  clip keeps the compiled decoder to one graph. Running out of memory halves the patches.
 - `server/sparse_attention.py` computes NABLA attention without flex attention: a group of
   query blocks attends to the key blocks any of them selected, through plain
   `scaled_dot_product_attention`, with the blocks each one did not select masked out. It
