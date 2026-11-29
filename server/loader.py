@@ -38,6 +38,7 @@ import re
 import sys
 import tempfile
 import time
+import warnings
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -48,6 +49,11 @@ import torch
 import torch.nn.functional as F
 
 REPO_ID = "kandinskylab/Kandinsky-6.0-VSR-2.0-distilled2steps-Diffusers"
+
+# kandinsky_sr imports its own DiT, whose helpers are decorated with CUDA autocast, as a side
+# effect of the video I/O modules used here. That DiT never runs (the model runs through
+# Diffusers, on whatever device was picked), so the warning it prints off CUDA is only noise.
+warnings.filterwarnings("ignore", message="CUDA is not available or torch_xla is imported")
 NUM_STEPS = 2  # the distilled checkpoint is trained for exactly 2 evaluations per tile
 GB = 1024**3
 LAUNCHER_DIR = Path(__file__).resolve().parent.parent
@@ -155,8 +161,9 @@ def _memory_info(device: torch.device) -> tuple[float, float] | None:
             total = torch.xpu.get_device_properties(device).total_memory
             return total / GB, total / GB
         if device.type == "mps" and hasattr(torch.mps, "recommended_max_memory"):
+            # Unified memory has no "free" figure; the cap set in load() is what a run may use.
             total = torch.mps.recommended_max_memory() / GB
-            return total, total
+            return total * MPS_MEMORY_FRACTION, total
     except Exception:  # noqa: BLE001 - memory probing is best effort
         return None
     return None
@@ -274,6 +281,12 @@ def flex_compile_problem(device: torch.device) -> str | None:
         return None
     except Exception as exc:  # noqa: BLE001 - any failure means "use the fallback"
         return describe_error(exc).splitlines()[0][:200]
+
+
+def k6sr_attention_class():
+    from diffusers.models.transformers.transformer_kandinsky6_sr import Kandinsky6SRAttention
+
+    return Kandinsky6SRAttention
 
 
 def pick_dtype(preference: str) -> torch.dtype:
@@ -394,6 +407,11 @@ def run_budget_gb(device: torch.device) -> float | None:
 
 
 CAP_MARGIN_GB = 0.25  # for memory the allocator doesn't see (kernels, driver)
+# Apple GPUs: the share of Metal's recommended working set this process may allocate. PyTorch's
+# default lets MPS allocate up to 1.7x that, far past what unified memory holds next to macOS,
+# so a run that needs too much swaps until the Mac freezes. Capped, it fails with an
+# out-of-memory error instead, which the window and decode retries recover from.
+MPS_MEMORY_FRACTION = 0.9
 
 
 def can_cap(device: torch.device) -> bool:
@@ -454,6 +472,12 @@ def load(settings: Settings | None = None):
         notes.append(f"The '{profile}' profile saves nothing on unified memory; using 'full'.")
         profile = "full"
     dtype = pick_dtype(settings.dtype)
+    if device.type == "mps":
+        try:
+            torch.mps.set_per_process_memory_fraction(MPS_MEMORY_FRACTION)
+        except Exception as error:  # noqa: BLE001 - keep running uncapped rather than not at all
+            notes.append(f"Could not cap Apple GPU memory ({describe_error(error).splitlines()[0][:120]}): "
+                         "a run that needs too much memory may slow the whole Mac down.")
     device_label = describe_device(device)
     memory = memory_info(device)
 
@@ -480,6 +504,15 @@ def load(settings: Settings | None = None):
     print(f"Loading {REPO_ID} for {device_label}, profile {profile}", flush=True)
     pipe = _from_pretrained(dtype)
     transformer, vae, bank = pipe.transformer, pipe.vae, pipe.latent_upscaler
+
+    if device.type != "cuda":
+        # The attention takes float32 queries and keys into bf16 RMSNorm weights, a mix that
+        # has no fused kernel off CUDA ("Mismatch dtype between input and weight"). The same
+        # weights in float32 give the same result through the fused path.
+        for module in transformer.modules():
+            if isinstance(module, k6sr_attention_class()):
+                module.query_norm.float()
+                module.key_norm.float()
 
     if attention == "sparse":
         import sparse_attention
@@ -863,15 +896,49 @@ class VideoSR:
 
         latents = latents.to(self.vae.dtype) / self.vae.config.scaling_factor
         width = latents.shape[-1]
-        spans = spatial_decode_spans(width, min(self.report.vae_strips, width), VAE_STRIP_OVERLAP)
-        parts = []
-        for start, end in spans:
-            video = self._decode_strip(latents[..., start:end])
-            pixels = ((video.float() + 1) * 128).clamp_(0, 255)
-            del video
-            parts.append(pixels if len(spans) == 1 else pixels.half().cpu())
-            del pixels
-        return parts[0] if len(parts) == 1 else blend_spatial_decode(parts, spans, width, VAE_STRIP_OVERLAP)
+        while True:
+            spans = spatial_decode_spans(width, min(self.report.vae_strips, width), VAE_STRIP_OVERLAP)
+            parts = []
+            try:
+                for start, end in spans:
+                    video = self._decode_strip(latents[..., start:end])
+                    pixels = ((video.float() + 1) * 128).clamp_(0, 255)
+                    del video
+                    parts.append(pixels if len(spans) == 1 else pixels.half().cpu())
+                    del pixels
+                return parts[0] if len(parts) == 1 else blend_spatial_decode(parts, spans, width, VAE_STRIP_OVERLAP)
+            except Exception as error:
+                # Decoding takes the most memory of a tile, and shorter time windows don't make
+                # it smaller (it decodes 4 frames at a time): narrower strips do.
+                if not _is_oom(error) or self.report.vae_strips >= min(8, width):
+                    raise
+            parts = []
+            _empty_cache(self.device)
+            self.report.vae_strips = min(8, width, self.report.vae_strips * 2)
+            log(f"  ran out of memory decoding a tile; decoding in {self.report.vae_strips} strips from now on")
+
+    def _clock(self) -> float:
+        """time.perf_counter() once the device has finished the work queued so far."""
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+        elif self.device.type == "mps":
+            torch.mps.synchronize()
+        elif self.device.type == "xpu":
+            torch.xpu.synchronize(self.device)
+        return time.perf_counter()
+
+    def _log_tile_times(self, bar, stamps: list[float], decoded_here: bool) -> None:
+        """One line for the first tile of each window: where its time went, and GPU memory."""
+        steps = [later - earlier for earlier, later in zip(stamps, stamps[1:])]
+        parts = [f"denoising step {n} {seconds:.1f} s" for n, seconds in enumerate(steps[:NUM_STEPS], 1)]
+        if decoded_here and len(steps) > NUM_STEPS:
+            parts.append(f"decoding {steps[NUM_STEPS]:.1f} s")
+        memory = ""
+        if self.device.type == "mps":
+            memory = f"; GPU memory {torch.mps.driver_allocated_memory() / GB:.1f} GB"
+        elif self.device.type == "cuda":
+            memory = f"; GPU memory peak {torch.cuda.max_memory_reserved(self.device) / GB:.1f} GB"
+        bar_log(bar, f"  first tile: {', '.join(parts)}{memory}")
 
     def _decode_room_gb(self) -> float | None:
         """Memory the decoder may still take, GiB (None: unknown)."""
@@ -1109,6 +1176,7 @@ class VideoSR:
         try:
             for start in range(0, tiles, batch):
                 indices = list(range(start, min(start + batch, tiles)))
+                stamps = [self._clock()] if start == 0 else None
                 lq = torch.cat([lq_tiles[i] for i in indices]).to(self.device).permute(0, 2, 3, 4, 1)  # (B, t, h, w, C)
                 if len(clip_noise) < indices[-1] + 1:
                     # One draw for this batch over the whole clip: with a single window this is
@@ -1132,6 +1200,8 @@ class VideoSR:
                         prediction = self.transformer(hidden_states=model_input, timestep=t.expand(len(indices)),
                                                       return_dict=False)[0]
                         tile_latents = self.scheduler.step(prediction, t, tile_latents, return_dict=False)[0]
+                        if stamps is not None:
+                            stamps.append(self._clock())
                 if latent_stitch:
                     for latent, index in zip(tile_latents.permute(0, 4, 1, 2, 3), indices):
                         top, left = (position * scale // snap for position in plan.grid[index])
@@ -1139,6 +1209,8 @@ class VideoSR:
                         stitched[:, :, top:top + h, left:left + w] += latent.float().cpu() * latent_window[:h, :w]
                         stitch_weight[top:top + h, left:left + w] += latent_window[:h, :w]
                     del tile_latents, noise, lq, latent
+                    if stamps is not None:
+                        self._log_tile_times(bar, stamps, decoded_here=False)
                     last = indices[-1] + 1 == tiles  # its bar step waits for the decode
                     bar.update(len(indices) - last)
                     if progress and not last:
@@ -1153,6 +1225,9 @@ class VideoSR:
                     top, left = plan.grid[index]
                     canvas.add(tile, top * scale, left * scale)
                 del decoded, tile, tile_latents, noise, lq  # `tile` would keep the decoded pixels alive
+                if stamps is not None:
+                    stamps.append(self._clock())
+                    self._log_tile_times(bar, stamps, decoded_here=True)
                 bar.update(len(indices))
                 if progress:
                     progress("tiles", done_before + indices[-1] + 1, total)

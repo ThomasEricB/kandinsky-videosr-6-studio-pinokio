@@ -145,7 +145,10 @@ def compiled_flex_attention():
     if _compiled_flex is None:
         from torch.nn.attention.flex_attention import flex_attention
 
-        _compiled_flex = torch.compile(flex_attention, dynamic=True)
+        # fullgraph: if Dynamo can't compile it, fail (and fall back to the block-sparse SDPA)
+        # instead of running flex attention eagerly, which builds the whole attention matrix:
+        # tens of GB for one tile, enough to swap a Mac until it freezes.
+        _compiled_flex = torch.compile(flex_attention, dynamic=True, fullgraph=True)
     return _compiled_flex
 
 
