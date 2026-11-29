@@ -218,7 +218,7 @@ curl -sN $URL/gradio_api/call/upscale/$ID
   picked from what is free at startup, the windows from what is free when each run starts.
 - **"Flex attention did not compile"** at startup: Triton (or, on a Mac, Metal) can't build
   kernels on this machine, so the slower compiler-free attention is used. On Windows, reinstall
-  (it installs `triton-windows`); on a Mac, Update and reinstall to get PyTorch 2.13.
+  (it installs `triton-windows`); on a Mac, run Update to get PyTorch 2.15.
 - **"Flex attention failed on a real tile"** during a run: the compiled kernels passed the
   startup check but not a full-size tile. The run carries on with the compiler-free attention
   (same result, slower); please report the message.

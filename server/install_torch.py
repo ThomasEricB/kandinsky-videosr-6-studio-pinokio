@@ -23,10 +23,15 @@ import sys
 
 TORCH = "2.13.0"
 TORCH_CU128 = "2.11.0"  # newest release that still ships cu128 wheels
+# Apple Silicon: 2.15 moved MPS constant padding to Metal kernels. Through MPSGraph, the
+# padding every causal Conv3d of a video VAE does piled up driver memory (270 GiB vs 8 GiB
+# for Wan2.2's VAE in the maintainers' numbers). torchvision 0.29 (built for 2.14, allows
+# torch>=2.14) is the newest; it imports and runs its ops on 2.15.
+TORCH_MAC = "2.15.0"
 # Triton builds matching each torch release, for flex attention on Windows (torch's Linux
 # wheels pull Triton themselves). torch 2.13 = Triton 3.7, torch 2.11 = Triton 3.6.
 TRITON_WINDOWS = {TORCH: "triton-windows>=3.7,<3.8", TORCH_CU128: "triton-windows>=3.6,<3.7"}
-TORCHVISION = {TORCH: "0.28.0", TORCH_CU128: "0.26.0"}
+TORCHVISION = {TORCH: "0.28.0", TORCH_CU128: "0.26.0", TORCH_MAC: "0.29.2"}
 INDEX = "https://download.pytorch.org/whl/"
 
 
@@ -55,7 +60,7 @@ def choose(gpu: str) -> tuple[str, str | None, str]:
     if system == "darwin":
         if machine != "arm64":
             sys.exit("Error: Intel Macs are not supported (PyTorch >= 2.10 has no x86_64 macOS wheels).")
-        return TORCH, None, "Apple Silicon: PyPI wheel with MPS"
+        return TORCH_MAC, None, "Apple Silicon: PyPI wheel with MPS"
 
     if gpu == "nvidia":
         info = nvidia_info()
