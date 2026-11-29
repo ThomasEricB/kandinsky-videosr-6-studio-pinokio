@@ -549,6 +549,56 @@ def hann_window_2d(height: int, width: int) -> torch.Tensor:
     return window_y[:, None] * window_x[None, :]
 
 
+def edge_ramps(length: int, first: bool, last: bool, fade: int) -> torch.Tensor:
+    """1 inside, a linear fade over `fade` samples at the edges that meet a neighbour."""
+    ramp = torch.ones(length)
+    fade = min(fade, length)
+    if fade > 0:
+        steps = torch.linspace(0.0, 1.0, fade + 2)[1:-1]
+        if not first:
+            ramp[:fade] = steps
+        if not last:
+            ramp[-fade:] = steps.flip(0)
+    return ramp
+
+
+def patch_starts(length: int, size: int) -> list[int]:
+    """Evenly spread starts of `size`-long patches covering 0..length."""
+    count = 1 if size >= length else math.ceil((length - size) / max(1, size - 2 * VAE_STRIP_OVERLAP)) + 1
+    if count == 1:
+        return [0]
+    return [round(index * (length - size) / (count - 1)) for index in range(count)]
+
+
+def decode_grid(height: int, width: int, max_area: int) -> tuple[int, int]:
+    """(patch height, patch width) in latents for decoding a whole frame of height x width latents.
+
+    Every patch has the same size, so a compiled decoder builds one graph per clip size, and
+    neighbours share at least 2 x VAE_STRIP_OVERLAP latents to cross-fade over. Picks the
+    smallest total decoded area whose patches stay within `max_area` latents.
+    """
+    best = None
+    margin = 2 * VAE_STRIP_OVERLAP
+    max_area = max(max_area, (2 * margin) ** 2)  # patches much smaller than their overlaps get nowhere
+    for rows in range(1, height + 1):
+        patch_h = height if rows == 1 else min(height, math.ceil((height + (rows - 1) * margin) / rows))
+        for cols in range(1, width + 1):
+            patch_w = width if cols == 1 else min(width, math.ceil((width + (cols - 1) * margin) / cols))
+            if patch_h * patch_w > max_area:
+                continue
+            count = len(patch_starts(height, patch_h)) * len(patch_starts(width, patch_w))
+            key = (count * patch_h * patch_w, count)
+            if best is None or key < best[0]:
+                best = (key, (patch_h, patch_w))
+            break  # more columns only make the patches smaller and the total larger
+    return best[1] if best else (min(height, 2 * margin), min(width, 2 * margin))
+
+
+# Measured KVAE decode memory on an RTX 5090 (bfloat16, 4-frame segments), per latent pixel
+# of the decoded area, besides the weights: about the same for 9 and 73 latent frames.
+DECODE_BYTES_PER_LATENT = {"compiled": 5.6e6, "eager": 4.7e6}
+
+
 @dataclass
 class TilePlan:
     tiling_scale: int
@@ -578,13 +628,20 @@ class Canvas:
         self.weight = torch.zeros((height, width), dtype=torch.float32)
         self.window = hann_window_2d(*base_hw)
 
-    def add(self, tile: torch.Tensor, top: int, left: int) -> None:
-        """tile: (3, T, h, w) pixel values 0..255 on any device."""
+    def add(self, tile: torch.Tensor, top: int, left: int, window: torch.Tensor | None = None,
+            unit: bool = False) -> None:
+        """tile: (3, T, h, w) on any device, pixel values 0..255 (or -1..1, the KVAE's output, with `unit`).
+
+        `window` replaces the Hann window of the trained tile size.
+        """
         h, w = tile.shape[-2:]
-        window = self.window[:h, :w]
+        window = (self.window if window is None else window)[:h, :w]
+        device_window = window.to(tile.device)
         for start in range(0, tile.shape[1], 16):  # frame chunks keep the float32 temporary small
-            part = tile[:, start:start + 16].float().cpu() * window
-            self.sum[:, start:start + 16, top:top + h, left:left + w] += part.half()
+            part = tile[:, start:start + 16].float()
+            if unit:
+                part = ((part + 1) * 128).clamp_(0, 255)
+            self.sum[:, start:start + 16, top:top + h, left:left + w] += (part * device_window).half().cpu()
         self.weight[top:top + h, left:left + w] += window
 
     def finish(self, height: int, width: int) -> torch.Tensor:
@@ -758,6 +815,7 @@ class VideoSR:
         # (scale, height, width) -> (window, budget GiB) a run had to fall back to after running
         # out of memory; later clips of that size start there instead of failing again.
         self.fitted: dict[tuple, tuple[int, float]] = {}
+        self.cap_gb: float | None = None  # the allocator cap of the current run
 
     def plan(self, height: int, width: int, resolution_scale: float, overlap: float) -> TilePlan:
         tiling_scale, pre = (2, 1.125) if resolution_scale == 2.25 else (int(resolution_scale), 1.0)
@@ -815,6 +873,74 @@ class VideoSR:
             del pixels
         return parts[0] if len(parts) == 1 else blend_spatial_decode(parts, spans, width, VAE_STRIP_OVERLAP)
 
+    def _decode_room_gb(self) -> float | None:
+        """Memory the decoder may still take, GiB (None: unknown)."""
+        if self.device.type in ("cuda", "xpu"):
+            module = torch.cuda if self.device.type == "cuda" else torch.xpu
+            limit = self.cap_gb
+            if limit is None:
+                info = memory_info(self.device)
+                if info is None:
+                    return None
+                return info[0] + (held_gb(self.device) - module.memory_allocated(self.device) / GB)
+            return limit - module.memory_allocated(self.device) / GB
+        if self.device.type == "mps":
+            info = memory_info(self.device)
+            return None if info is None else info[1] - torch.mps.current_allocated_memory() / GB
+        ram = system_ram_gb()
+        return ram[0] if ram else None
+
+    def _stitch_latents(self, stitched: torch.Tensor, canvas: Canvas, bar, progress, done: int, total: int) -> None:
+        """Decode a whole frame's blended latents (C, t, h, w, system RAM) into `canvas`.
+
+        The frame is decoded in patches as large as the free memory allows, all of one size,
+        cross-faded over VAE_STRIP_OVERLAP latents like the strips of `_decode`. Overlapping
+        tiles are decoded once instead of once per tile, and their detail isn't averaged away
+        (averaging the pixels of tiles that each drew their own fine detail softens it).
+        Running out of memory halves the patches and decodes again.
+        """
+        lat_h, lat_w = stitched.shape[-2:]
+        frames = (stitched.shape[1] - 1) * 4 + 1
+        compiled = getattr(self.vae.decoder, "_compiled_call_impl", None) is not None
+        per_latent = DECODE_BYTES_PER_LATENT["compiled" if compiled else "eager"] + 3 * frames * 256 * 2
+        snap = self.snap
+        with self.residency.use(self.vae), torch.no_grad():
+            room = self._decode_room_gb()
+            if room is None:  # as much as one tile in the profile's strips
+                base_h, base_w = canvas.window.shape
+                max_area = base_h * base_w // (snap * snap * self.report.vae_strips)
+            else:
+                max_area = int(max(0.0, room - 0.5) * 0.85 * GB / per_latent)
+            while True:
+                patch_h, patch_w = decode_grid(lat_h, lat_w, max_area)
+                rows, cols = patch_starts(lat_h, patch_h), patch_starts(lat_w, patch_w)
+                count = len(rows) * len(cols)
+                try:
+                    for number, (top, left) in enumerate(((r, c) for r in rows for c in cols), 1):
+                        bar.set_postfix_str(f"decoding the frame, part {number}/{count}")
+                        if progress:
+                            progress(f"decoding the frame, part {number} of {count}", done, total)
+                        piece = stitched[None, :, :, top:top + patch_h, left:left + patch_w]
+                        piece = piece.to(self.device, self.vae.dtype) / self.vae.config.scaling_factor
+                        video = self._decode_strip(piece)[0]
+                        del piece
+                        window = (edge_ramps(patch_h * snap, top == 0, top + patch_h >= lat_h,
+                                             VAE_STRIP_OVERLAP * snap)[:, None]
+                                  * edge_ramps(patch_w * snap, left == 0, left + patch_w >= lat_w,
+                                               VAE_STRIP_OVERLAP * snap)[None, :])
+                        canvas.add(video, top * snap, left * snap, window=window, unit=True)
+                        del video
+                    return
+                except Exception as error:
+                    if not _is_oom(error) or max_area <= (4 * VAE_STRIP_OVERLAP) ** 2:
+                        raise
+                # Outside the except block, so the failed patch's memory is released first.
+                canvas.sum.zero_()
+                canvas.weight.zero_()
+                _empty_cache(self.device)
+                max_area //= 2
+                bar_log(bar, "  ran out of memory decoding the frame; retrying in smaller parts")
+
     def _decode_strip(self, latents: torch.Tensor) -> torch.Tensor:
         try:
             return self.vae.decode(latents, return_dict=False)[0]
@@ -828,8 +954,12 @@ class VideoSR:
             return self.vae.decode(latents, return_dict=False)[0]
 
     def upscale(self, video: torch.Tensor, resolution_scale: float, seed: int = 42, overlap: float = 0.2,
-                progress: ProgressHook | None = None, sink: Callable | None = None) -> torch.Tensor | None:
+                progress: ProgressHook | None = None, sink: Callable | None = None,
+                latent_stitch: bool = False) -> torch.Tensor | None:
         """Super-resolve a (T, 3, H, W) uint8 clip with 1 + 8k frames.
+
+        `latent_stitch` blends the denoised tiles in latent space and decodes the whole frame
+        once, instead of decoding every tile and blending pixels (see `_stitch_latents`).
 
         Returns (3, T, H', W') uint8, or, with a `sink`, hands it finished frames as they are
         ready, `sink(frames (3, n, H', W') uint8, index of the first)`, and returns None. A
@@ -846,8 +976,9 @@ class VideoSR:
         fitted = self.fitted.get(key)
         if fitted and window > fitted[0] and (budget or 0) <= fitted[1] + 1:
             window = fitted[0]  # this size ran out of memory before with as much to spare
-        if budget is not None and can_cap(self.device):
-            _memory_cap(self.device, budget - CAP_MARGIN_GB)
+        self.cap_gb = budget - CAP_MARGIN_GB if budget is not None and can_cap(self.device) else None
+        if self.cap_gb is not None:
+            _memory_cap(self.device, self.cap_gb)
         collected: dict[str, torch.Tensor] = {}
         if sink is None:
             def sink(chunk: torch.Tensor, first: int) -> None:  # noqa: F811 - collect the whole result
@@ -859,7 +990,7 @@ class VideoSR:
             while True:
                 try:
                     self._upscale(video, float(resolution_scale), seed, overlap, progress, source_padding,
-                                  tqdm, window, sink)
+                                  tqdm, window, sink, latent_stitch)
                     if retried:
                         self.fitted[key] = (window, budget or 0)
                     return collected.get("out")
@@ -877,7 +1008,8 @@ class VideoSR:
             _memory_cap(self.device, None)
             _empty_cache(self.device)
 
-    def _upscale(self, video, resolution_scale, seed, overlap, progress, source_padding, tqdm, window, sink):
+    def _upscale(self, video, resolution_scale, seed, overlap, progress, source_padding, tqdm, window, sink,
+                 latent_stitch=False):
         frames, _, height, width = video.shape
         plan = self.plan(height, width, resolution_scale, overlap)
         if plan.pre_upscale != 1.0:
@@ -920,7 +1052,7 @@ class VideoSR:
                     bar_log(bar, f"  window {number + 1}/{len(starts)}: frames {start + 1}-{start + window}")
                 part = self._upscale_window(
                     video[start:start + window], plan, scale, generator, clip_noise, latent_frames, start // 4,
-                    bar, progress, number * tiles, total)
+                    bar, progress, number * tiles, total, latent_stitch)
                 part = part[:, :, :out_h, :out_w]
                 if pending is None:
                     pending, pending_start = part, start
@@ -939,7 +1071,7 @@ class VideoSR:
             bar.close()
 
     def _upscale_window(self, video, plan, scale, generator, clip_noise, latent_frames, latent_start,
-                        bar, progress, done_before, total):
+                        bar, progress, done_before, total, latent_stitch=False):
         """Super-resolve one window of frames. Returns (3, T, H', W') uint8 of the padded size."""
         frames = video.shape[0]
         padded_h, padded_w = video.shape[-2:]
@@ -963,8 +1095,15 @@ class VideoSR:
                 lq_tiles.append(upscaler(piece.to(self.dtype)).to("cpu", self.dtype))
         del latents
 
-        # 2. Denoise each tile in two steps, decode it and blend it into the canvas.
+        # 2. Denoise each tile in two steps, decode it and blend it into the canvas (or, with
+        #    latent_stitch, blend its latents into the whole frame's, decoded at the end).
         canvas = Canvas(frames, padded_h * scale, padded_w * scale, (base_h, base_w))
+        stitched = stitch_weight = None
+        if latent_stitch:
+            lat_h, lat_w = padded_h * scale // snap, padded_w * scale // snap
+            stitched = torch.zeros((self.vae.config.latent_channels, (frames - 1) // 4 + 1, lat_h, lat_w))
+            stitch_weight = torch.zeros((lat_h, lat_w))
+            latent_window = hann_window_2d(base_h // snap, base_w // snap)
         noise_scale = 0.7  # the LQ-latent degradation the model was trained on (sr_params.lq_noise_scale)
         batch = self.report.tile_batch
         try:
@@ -993,6 +1132,18 @@ class VideoSR:
                         prediction = self.transformer(hidden_states=model_input, timestep=t.expand(len(indices)),
                                                       return_dict=False)[0]
                         tile_latents = self.scheduler.step(prediction, t, tile_latents, return_dict=False)[0]
+                if latent_stitch:
+                    for latent, index in zip(tile_latents.permute(0, 4, 1, 2, 3), indices):
+                        top, left = (position * scale // snap for position in plan.grid[index])
+                        h, w = latent.shape[-2:]
+                        stitched[:, :, top:top + h, left:left + w] += latent.float().cpu() * latent_window[:h, :w]
+                        stitch_weight[top:top + h, left:left + w] += latent_window[:h, :w]
+                    del tile_latents, noise, lq, latent
+                    last = indices[-1] + 1 == tiles  # its bar step waits for the decode
+                    bar.update(len(indices) - last)
+                    if progress and not last:
+                        progress("tiles", done_before + indices[-1] + 1, total)
+                    continue
                 bar.set_postfix_str(f"tile {indices[-1] + 1}: decoding")
                 if progress:
                     progress("decoding", done_before + start, total)
@@ -1005,6 +1156,13 @@ class VideoSR:
                 bar.update(len(indices))
                 if progress:
                     progress("tiles", done_before + indices[-1] + 1, total)
+            if latent_stitch:
+                stitched /= stitch_weight
+                self._stitch_latents(stitched, canvas, bar, progress, done_before + tiles - 1, total)
+                del stitched
+                bar.update(1)
+                if progress:
+                    progress("tiles", done_before + tiles, total)
             return canvas.finish(padded_h * scale, padded_w * scale)
         finally:
             canvas.close()

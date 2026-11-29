@@ -87,7 +87,7 @@ def result_name(source: Path, scale: float, seed: int) -> str:
 
 
 def process_file(sr: loader.VideoSR, source: Path, target: Path, scale: float, seed: int, overlap: float,
-                 delivery: str, progress=None, no_limit: bool = False) -> dict:
+                 delivery: str, progress=None, no_limit: bool = False, latent_stitch: bool = False) -> dict:
     """Upscale one video file to `target`. Returns what the Space's result panel shows.
 
     With `no_limit` the whole video is upscaled (in windows of at most 15 s) and written to
@@ -120,7 +120,8 @@ def process_file(sr: loader.VideoSR, source: Path, target: Path, scale: float, s
             writer.write(chunk, first)
 
         try:
-            sr.upscale(video, scale, seed=seed, overlap=overlap, progress=progress, sink=sink)
+            sr.upscale(video, scale, seed=seed, overlap=overlap, progress=progress, sink=sink,
+                       latent_stitch=latent_stitch)
             writer.close()
         except BaseException:
             writer.abort()
@@ -129,7 +130,8 @@ def process_file(sr: loader.VideoSR, source: Path, target: Path, scale: float, s
         out_h, out_w = writer.size
         frame_count = writer.written
     else:
-        frames = downscale(sr.upscale(video, scale, seed=seed, overlap=overlap, progress=progress))
+        frames = downscale(sr.upscale(video, scale, seed=seed, overlap=overlap, progress=progress,
+                                      latent_stitch=latent_stitch))
         loader.save_clip(frames, target, fps, source)
         sr_middle = frames[:, middle:middle + 1]
         out_h, out_w = frames.shape[2], frames.shape[3]
@@ -183,6 +185,19 @@ def seed_controls(number_cls=None, **number_kwargs) -> tuple[gr.Checkbox, gr.Num
 NO_LENGTH_LIMIT = contextvars.ContextVar("no_length_limit", default=False)
 
 
+# The same for the "Blend tiles in latent space" box.
+LATENT_STITCH = contextvars.ContextVar("latent_stitch", default=False)
+
+
+def latent_stitch_control() -> gr.Checkbox:
+    return gr.Checkbox(
+        value=False, label="Blend tiles in latent space (faster rendering, shorter wait) (experimental)",
+        info="The video is upscaled in overlapping pieces. This joins them before they are turned back into "
+             "frames, so each frame is turned back once instead of once per piece: results come sooner, most "
+             "of all at ×4, and the overlaps stay as sharp as the rest. It differs from the official method "
+             "only where the pieces overlap.")
+
+
 def no_limit_control() -> gr.Checkbox:
     return gr.Checkbox(
         value=False, label="No 15 s limit (stream long videos to disk)",
@@ -210,6 +225,7 @@ def random_seed_in_space_ui(found: list):
         made = original_dropdown(*args, **kwargs)
         if kwargs.get("label") == "Downscale the result to" and len(found) == 1:
             found.append(no_limit_control())
+            found.append(latent_stitch_control())
         return made
 
     gr.Number, gr.Dropdown = number, dropdown
@@ -220,11 +236,12 @@ def random_seed_in_space_ui(found: list):
 
 
 def wire_local_controls(blocks: gr.Blocks, randomize: gr.Checkbox, seed: gr.Number,
-                        no_limit: gr.Checkbox | None) -> bool:
+                        no_limit: gr.Checkbox | None, latent_stitch: gr.Checkbox | None = None) -> bool:
     """Feed the added controls to the Space's Upscale event and show the seed it used.
 
-    The event's inputs are (video, scale, seed, overlap, target); the Random seed and No 15 s
-    limit boxes become a sixth and seventh input, and the seed field an extra output. Returns
+    The event's inputs are (video, scale, seed, overlap, target); the Random seed, No 15 s
+    limit and latent blending boxes become the sixth to eighth inputs, and the seed field an
+    extra output. Returns
     False, leaving the event as it is, if a Space update changed that layout.
     """
     for block_fn in blocks.fns.values():
@@ -235,20 +252,24 @@ def wire_local_controls(blocks: gr.Blocks, randomize: gr.Checkbox, seed: gr.Numb
         original = block_fn.fn
 
         # Parameter names are the API's:
-        # /upscale(video, scale, seed, overlap, target, random_seed, no_length_limit).
+        # /upscale(video, scale, seed, overlap, target, random_seed, no_length_limit, latent_stitch).
         def upscale(video, scale, seed, overlap, target, random_seed=True, no_length_limit=False,
-                    progress: gr.Progress = gr.Progress()):  # noqa: B008
+                    latent_stitch=False, progress: gr.Progress = gr.Progress()):  # noqa: B008
             seed = new_seed() if random_seed else int(seed or 0)
             token = NO_LENGTH_LIMIT.set(bool(no_length_limit))
+            stitch_token = LATENT_STITCH.set(bool(latent_stitch))
             try:
                 return (*original(video, scale, seed, overlap, target, progress=progress), seed)
             finally:
+                LATENT_STITCH.reset(stitch_token)
                 NO_LENGTH_LIMIT.reset(token)
 
         block_fn.fn = upscale
         block_fn.inputs.append(randomize)
         if no_limit is not None:
             block_fn.inputs.append(no_limit)
+            if latent_stitch is not None:
+                block_fn.inputs.append(latent_stitch)
         block_fn.outputs.append(seed)
         return True
     return False
@@ -330,7 +351,8 @@ def make_upscale(sr: loader.VideoSR, settings: loader.Settings):
         path = loader.unique(settings.output_dir / f"{stamp}_{result_name(source, scale, seed)}")
         try:
             return SRResult(**process_file(sr, source, path, scale, seed, float(overlap), target, report,
-                                           no_limit=NO_LENGTH_LIMIT.get()))
+                                           no_limit=NO_LENGTH_LIMIT.get(),
+                                           latent_stitch=LATENT_STITCH.get()))
         except loader.OutOfMemory as error:
             loader.log(f"✖ Failed - {error}")
             raise gr.Error(str(error), print_exception=False) from error
@@ -518,6 +540,7 @@ def batch_tab(sr: loader.VideoSR, settings: loader.Settings) -> None:
                                     info="Fraction of the tile size")
                 target = gr.Dropdown(TARGET_CHOICES, value="none", label="Downscale the result to")
                 no_limit = no_limit_control()
+                latent_stitch = latent_stitch_control()
             output = gr.Textbox(label="Output folder", value=str(default_out))
             overwrite = gr.Checkbox(label="Overwrite results that already exist", value=False)
             with gr.Row():
@@ -540,7 +563,7 @@ def batch_tab(sr: loader.VideoSR, settings: loader.Settings) -> None:
 
     def go(uploaded, paths_text, scale_value, seed_value, overlap_value, target_value, output_text,
            overwrite_value, subfolders_value=False, random_seed=True, no_length_limit=False,
-           progress: gr.Progress = gr.Progress()):  # noqa: B008
+           latent_stitch=False, progress: gr.Progress = gr.Progress()):  # noqa: B008
         scale_value = float(scale_value)
         seed_value = None if random_seed else int(seed_value or 0)
         out_root = Path((output_text or "").strip() or default_out).expanduser()
@@ -585,7 +608,8 @@ def batch_tab(sr: loader.VideoSR, settings: loader.Settings) -> None:
 
             try:
                 result = process_file(sr, source, target_path, scale_value, video_seed, float(overlap_value),
-                                      target_value, report, no_limit=bool(no_length_limit))
+                                      target_value, report, no_limit=bool(no_length_limit),
+                                      latent_stitch=bool(latent_stitch))
                 counts["written"] += 1
                 for old in earlier:  # overwrite on: the new result replaces those of earlier runs
                     old.unlink(missing_ok=True)
@@ -612,7 +636,8 @@ def batch_tab(sr: loader.VideoSR, settings: loader.Settings) -> None:
         yield "\n".join(lines), done[-24:]
 
     event = run.click(
-        go, [files, paths, scale, seed, overlap, target, output, overwrite, subfolders, randomize, no_limit],
+        go, [files, paths, scale, seed, overlap, target, output, overwrite, subfolders, randomize, no_limit,
+             latent_stitch],
         [log, gallery],
         api_name="batch",
     )
@@ -656,7 +681,8 @@ def main() -> None:
     with random_seed_in_space_ui(found):
         upscale = ui.build_demo(EngineState(), space_settings)
     no_limit = found[1] if len(found) > 1 else None
-    if not (found and wire_local_controls(upscale, *found[0], no_limit)):
+    latent_stitch = found[2] if len(found) > 2 else None
+    if not (found and wire_local_controls(upscale, *found[0], no_limit, latent_stitch)):
         loader.log("⚠ The Space's UI changed: the Random seed option is not available on the Upscale tab")
     adapt_space_labels(upscale)
     log_failures(upscale)
